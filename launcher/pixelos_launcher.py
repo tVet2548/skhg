@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 PixelOS 17 Portable Desktop Launcher & Performance Control Center
-Zero-install portable GUI built for Intel Core i5-3475S + Intel HD 2500.
+Zero-install portable GUI built for Intel Core i5-3475S + Intel HD Graphics 4000 (0x0162).
 Manages Android Emulator (ARM64 Ranchu), ADB post-boot mods, Scrcpy mirroring,
 Drag-and-Drop APK/APKS/XAPK installation, GSF ID extraction, and +10GB sparse expansion.
 """
@@ -87,10 +87,13 @@ DEFAULT_CONFIG: dict = {
     "dns_server": "8.8.8.8,1.1.1.1",
     "show_boot_anim": False,
     "show_qemu_window": False,
-    "cpu_max": True,
+    "cpu_max": False,
+    "tcg_mode": "single",
+    "auto_fallback": True,
+    "gpu_backend": "swiftshader_indirect",
     "verbose_kmsg": True,
     "selinux_permissive": True,
-    "qemu_profile": "virt_minimal",
+    "qemu_profile": "ranchu_safe",
     "scrcpy_bitrate": "8M",
     "scrcpy_max_fps": 60,
 }
@@ -123,6 +126,18 @@ def load_config() -> dict:
                 cfg.update(loaded)
         except Exception:
             pass
+    # Migrate legacy unstable virt_minimal / virt_standard profiles to Ranchu safe baseline
+    legacy_profile = cfg.get("qemu_profile", "ranchu_safe")
+    if legacy_profile == "virt_minimal":
+        cfg["qemu_profile"] = "ranchu_safe"
+        cfg["tcg_mode"] = cfg.get("tcg_mode", "single")
+        cfg["cpu_max"] = False
+    elif legacy_profile == "virt_standard":
+        cfg["qemu_profile"] = "virt_compat"
+    if cfg.get("tcg_mode") not in ("single", "multi"):
+        cfg["tcg_mode"] = "single"
+    if cfg.get("gpu_backend") not in ("swiftshader_indirect", "angle_indirect"):
+        cfg["gpu_backend"] = "swiftshader_indirect"
     cfg["cpu_cores"] = max(1, min(HOST_CPU_MAX, int(cfg.get("cpu_cores", DEFAULT_CORES))))
     cfg["ram_mb"] = max(2048, min(16384, int(cfg.get("ram_mb", 3072))))
     return cfg
@@ -281,8 +296,8 @@ class PixelOSLauncherApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("PixelOS 17 Portable — Control & Performance Studio")
-        self.geometry("1040x730")
-        self.minsize(920, 660)
+        self.geometry("1060x780")
+        self.minsize(960, 710)
 
         self.cfg = load_config()
         self.job_guard = Win32JobGuard()
@@ -468,24 +483,26 @@ class PixelOSLauncherApp(ctk.CTk):
 
         ctk.CTkLabel(
             mod_frame,
-            text="Chế Độ Root & Vũ Khí Độ Mượt (HD 2500)",
+            text="Chế Độ Root & Cấu Hình Ổn Định (Intel HD 4000 · 0x0162)",
             font=ctk.CTkFont(size=14, weight="bold"),
-        ).grid(row=0, column=0, padx=14, pady=(12, 8), sticky="w")
+        ).grid(row=0, column=0, padx=14, pady=(10, 6), sticky="w")
 
         self.root_switch = ctk.CTkSegmentedButton(
             mod_frame,
             values=["Boot với KernelSU (Rooted)", "Boot Thường (Stock / No-KSU)"],
             command=self._on_root_mode_change,
         )
-        self.root_switch.grid(row=1, column=0, padx=14, pady=(2, 10), sticky="ew")
+        self.root_switch.grid(row=1, column=0, padx=14, pady=(2, 8), sticky="ew")
 
         self.ui_boost_var = tk.BooleanVar(value=True)
         self.watchdog_var = tk.BooleanVar(value=True)
         self.auto_scrcpy_var = tk.BooleanVar(value=True)
-        self.no_audio_var = tk.BooleanVar(value=False)
+        self.no_audio_var = tk.BooleanVar(value=True)
         self.show_boot_anim_var = tk.BooleanVar(value=False)
         self.show_qemu_var = tk.BooleanVar(value=False)
-        self.cpu_max_var = tk.BooleanVar(value=True)
+        self.cpu_max_var = tk.BooleanVar(value=False)
+        self.tcg_multi_var = tk.BooleanVar(value=False)
+        self.auto_fallback_var = tk.BooleanVar(value=True)
         self.verbose_kmsg_var = tk.BooleanVar(value=True)
         self.selinux_permissive_var = tk.BooleanVar(value=True)
 
@@ -494,78 +511,106 @@ class PixelOSLauncherApp(ctk.CTk):
             text="Siêu Mượt (Anim 0.25x, Tắt Blur, Fixed Performance)",
             variable=self.ui_boost_var,
             command=self._sync_ui_to_config,
-        ).grid(row=2, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=2, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
-            text="Chống Treo & Watchdog (Giám sát QEMU + Scrcpy)",
+            text="Watchdog + Auto Safe-Fallback (Tự phục hồi nếu treo sau SELinux 30s)",
+            variable=self.auto_fallback_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=3, column=0, padx=14, pady=2, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="Giám sát tiến trình QEMU + Scrcpy khi đang chạy",
             variable=self.watchdog_var,
             command=self._sync_ui_to_config,
-        ).grid(row=3, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=4, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Tự mở Scrcpy Direct3D H.264 ngay khi boot xong",
             variable=self.auto_scrcpy_var,
             command=self._sync_ui_to_config,
-        ).grid(row=4, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=5, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Tắt âm thanh Scrcpy (--no-audio, tránh vọng tiếng QEMU)",
             variable=self.no_audio_var,
             command=self._on_scrcpy_audio_switch,
-        ).grid(row=5, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=6, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Hiển thị Boot Animation (Tắt mặc định để boot nhanh)",
             variable=self.show_boot_anim_var,
             command=self._sync_ui_to_config,
-        ).grid(row=6, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=7, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Hiện cửa sổ QEMU gốc (Debug khi theo dõi boot)",
             variable=self.show_qemu_var,
             command=self._sync_ui_to_config,
-        ).grid(row=7, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=8, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
-            text="Giả lập CPU -cpu max (ARMv8.x LSE/PAC/BTI cho Android 15-17)",
+            text="Bật -cpu max (Thử nghiệm LSE/PAC — tắt mặc định cho Ranchu)",
             variable=self.cpu_max_var,
             command=self._sync_ui_to_config,
-        ).grid(row=8, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=9, column=0, padx=14, pady=2, sticky="w")
+
+        ctk.CTkSwitch(
+            mod_frame,
+            text="TCG Multi-Thread (Thử nghiệm — tắt để tránh deadlock KernelSU)",
+            variable=self.tcg_multi_var,
+            command=self._sync_ui_to_config,
+        ).grid(row=10, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="Verbose Kernel & Init Logs (in log kernel/init live)",
             variable=self.verbose_kmsg_var,
             command=self._sync_ui_to_config,
-        ).grid(row=9, column=0, padx=14, pady=3, sticky="w")
+        ).grid(row=11, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
             text="SELinux Permissive (-selinux permissive cho Custom GSI)",
             variable=self.selinux_permissive_var,
             command=self._sync_ui_to_config,
-        ).grid(row=10, column=0, padx=14, pady=(3, 6), sticky="w")
+        ).grid(row=12, column=0, padx=14, pady=(2, 4), sticky="w")
 
         qemu_row = ctk.CTkFrame(mod_frame, fg_color="transparent")
-        qemu_row.grid(row=11, column=0, padx=14, pady=(2, 10), sticky="ew")
+        qemu_row.grid(row=13, column=0, padx=14, pady=(2, 4), sticky="ew")
         qemu_row.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(qemu_row, text="Hồ sơ QEMU:", width=90, anchor="w").grid(row=0, column=0, sticky="w")
         self.qemu_profile_menu = ctk.CTkOptionMenu(
             qemu_row,
             values=[
-                "Virt Tối Giản (Khuyên dùng - WiFi + Âm thanh)",
-                "Virt Chuẩn (Đủ PCI Audio/WiFi/Vsock)",
+                "Ranchu An Toàn (Khuyên dùng - WiFi + Âm thanh)",
+                "Virt Tương Thích (PCI Virt + WiFi + Âm thanh)",
                 "Ranchu Không PCI (Legacy -no-audio)",
             ],
             command=self._on_qemu_profile_change,
         )
         self.qemu_profile_menu.grid(row=0, column=1, padx=(6, 0), sticky="ew")
+
+        gpu_row = ctk.CTkFrame(mod_frame, fg_color="transparent")
+        gpu_row.grid(row=14, column=0, padx=14, pady=(2, 10), sticky="ew")
+        gpu_row.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(gpu_row, text="GPU Backend:", width=90, anchor="w").grid(row=0, column=0, sticky="w")
+        self.gpu_backend_menu = ctk.CTkOptionMenu(
+            gpu_row,
+            values=[
+                "SwiftShader CPU (Mặc định ổn định)",
+                "ANGLE DX11 (Intel HD 4000 Hardware)",
+            ],
+            command=self._on_gpu_backend_change,
+        )
+        self.gpu_backend_menu.grid(row=0, column=1, padx=(6, 0), sticky="ew")
 
         # Quick Scrcpy & Capture Bar
         action_bar = ctk.CTkFrame(self.tab_control, corner_radius=10)
@@ -606,12 +651,13 @@ class PixelOSLauncherApp(ctk.CTk):
         )
         self.btn_record.pack(side="left", padx=6, pady=10)
 
-        ctk.CTkLabel(
+        self.hw_summary_label = ctk.CTkLabel(
             action_bar,
-            text="ARM64 TCG · WiFi + VirtioSnd · -gpu swiftshader_indirect",
+            text="ARM64 TCG (Single) · Ranchu · swiftshader_indirect",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color="#94A3B8",
-        ).pack(side="right", padx=14)
+        )
+        self.hw_summary_label.pack(side="right", padx=14)
 
         # Live Telemetry Console
         self.console_box = ctk.CTkTextbox(
@@ -620,7 +666,7 @@ class PixelOSLauncherApp(ctk.CTk):
             activate_scrollbars=True,
         )
         self.console_box.grid(row=2, column=0, columnspan=2, padx=6, pady=(6, 4), sticky="nsew")
-        self._log("PixelOS 17 Portable Studio đã sẵn sàng. Luôn giữ ổn định cho i5-3475S + Intel HD 2500.")
+        self._log("PixelOS 17 Portable Studio đã sẵn sàng. Tối ưu ổn định cho i5-3475S + Intel HD 4000 (0x0162).")
 
     def _build_tab_apk(self) -> None:
         self.tab_apk.grid_columnconfigure(0, weight=1)
@@ -828,19 +874,38 @@ class PixelOSLauncherApp(ctk.CTk):
         self.no_audio_var.set(bool(self.cfg.get("scrcpy_no_audio", True)))
         self.show_boot_anim_var.set(bool(self.cfg.get("show_boot_anim", False)))
         self.show_qemu_var.set(bool(self.cfg.get("show_qemu_window", False)))
-        self.cpu_max_var.set(bool(self.cfg.get("cpu_max", True)))
+        self.cpu_max_var.set(bool(self.cfg.get("cpu_max", False)))
+        self.tcg_multi_var.set(self.cfg.get("tcg_mode", "single") == "multi")
+        self.auto_fallback_var.set(bool(self.cfg.get("auto_fallback", True)))
         self.verbose_kmsg_var.set(bool(self.cfg.get("verbose_kmsg", True)))
         self.selinux_permissive_var.set(bool(self.cfg.get("selinux_permissive", True)))
 
-        qemu_profile = self.cfg.get("qemu_profile", "virt_minimal")
+        qemu_profile = self.cfg.get("qemu_profile", "ranchu_safe")
         if qemu_profile == "ranchu_no_audio":
             profile_label = "Ranchu Không PCI (Legacy -no-audio)"
-        elif qemu_profile == "virt_standard":
-            profile_label = "Virt Chuẩn (Đủ PCI Audio/WiFi/Vsock)"
+        elif qemu_profile == "virt_compat":
+            profile_label = "Virt Tương Thích (PCI Virt + WiFi + Âm thanh)"
         else:
-            profile_label = "Virt Tối Giản (Khuyên dùng - WiFi + Âm thanh)"
+            profile_label = "Ranchu An Toàn (Khuyên dùng - WiFi + Âm thanh)"
         self.qemu_profile_menu.set(profile_label)
+
+        gpu_backend = self.cfg.get("gpu_backend", "swiftshader_indirect")
+        if gpu_backend == "angle_indirect":
+            self.gpu_backend_menu.set("ANGLE DX11 (Intel HD 4000 Hardware)")
+        else:
+            self.gpu_backend_menu.set("SwiftShader CPU (Mặc định ổn định)")
+
+        self._update_hw_summary_label()
         self._update_scrcpy_audio_btn()
+
+    def _update_hw_summary_label(self) -> None:
+        if not hasattr(self, "hw_summary_label"):
+            return
+        tcg_lbl = "Multi" if self.cfg.get("tcg_mode", "single") == "multi" else "Single"
+        prof = self.cfg.get("qemu_profile", "ranchu_safe")
+        mach_lbl = "Virt" if prof == "virt_compat" else "Ranchu"
+        gpu_lbl = self.cfg.get("gpu_backend", "swiftshader_indirect")
+        self.hw_summary_label.configure(text=f"ARM64 TCG ({tcg_lbl}) · {mach_lbl} · -gpu {gpu_lbl}")
 
     def _populate_res_entries(self, w: int, h: int, dpi: int) -> None:
         for entry, val in ((self.width_entry, w), (self.height_entry, h), (self.dpi_entry, dpi)):
@@ -855,6 +920,8 @@ class PixelOSLauncherApp(ctk.CTk):
         self.cfg["show_boot_anim"] = bool(self.show_boot_anim_var.get())
         self.cfg["show_qemu_window"] = bool(self.show_qemu_var.get())
         self.cfg["cpu_max"] = bool(self.cpu_max_var.get())
+        self.cfg["tcg_mode"] = "multi" if self.tcg_multi_var.get() else "single"
+        self.cfg["auto_fallback"] = bool(self.auto_fallback_var.get())
         self.cfg["verbose_kmsg"] = bool(self.verbose_kmsg_var.get())
         self.cfg["selinux_permissive"] = bool(self.selinux_permissive_var.get())
         try:
@@ -863,6 +930,7 @@ class PixelOSLauncherApp(ctk.CTk):
             self.cfg["custom_dpi"] = max(120, int(self.dpi_entry.get().strip()))
         except ValueError:
             pass
+        self._update_hw_summary_label()
         save_config(self.cfg)
 
     def _on_cpu_slider(self, value: float) -> None:
@@ -891,14 +959,21 @@ class PixelOSLauncherApp(ctk.CTk):
         self._log(f"Đã chuyển chế độ boot sang: {choice}")
 
     def _on_qemu_profile_change(self, choice: str) -> None:
-        if "Ranchu" in choice:
+        if "Không PCI" in choice:
             self.cfg["qemu_profile"] = "ranchu_no_audio"
-        elif "Tối Giản" in choice:
-            self.cfg["qemu_profile"] = "virt_minimal"
+        elif "Virt" in choice:
+            self.cfg["qemu_profile"] = "virt_compat"
         else:
-            self.cfg["qemu_profile"] = "virt_standard"
+            self.cfg["qemu_profile"] = "ranchu_safe"
+        self._update_hw_summary_label()
         save_config(self.cfg)
         self._log(f"Đã chuyển hồ sơ QEMU sang: {choice}")
+
+    def _on_gpu_backend_change(self, choice: str) -> None:
+        self.cfg["gpu_backend"] = "angle_indirect" if "ANGLE" in choice else "swiftshader_indirect"
+        self._update_hw_summary_label()
+        save_config(self.cfg)
+        self._log(f"Đã chuyển GPU Renderer sang: {choice} ({self.cfg['gpu_backend']})")
 
     # --------------------------------------------------------------------------
     # Thread-Safe Logging & Status Queue
@@ -1027,6 +1102,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 f"target=android-{api_level}\n"
             )
 
+        gpu_mode = self.cfg.get("gpu_backend", "swiftshader_indirect")
         with open(avd_subdir / "config.ini", "w", encoding="utf-8") as f:
             f.write(
                 "AvdId=PixelOS17\n"
@@ -1045,10 +1121,10 @@ class PixelOSLauncherApp(ctk.CTk):
                 "hw.cpu.arch=arm64\n"
                 f"hw.cpu.ncore={self.cfg['cpu_cores']}\n"
                 "hw.dPad=no\n"
-                "hw.device.name=pixel_7\n"
+                "hw.device.name=generic_arm64\n"
                 "hw.gps=yes\n"
                 "hw.gpu.enabled=yes\n"
-                "hw.gpu.mode=swiftshader_indirect\n"
+                f"hw.gpu.mode={gpu_mode}\n"
                 "hw.initialOrientation=Portrait\n"
                 "hw.keyboard=yes\n"
                 f"hw.lcd.density={dpi}\n"
@@ -1063,7 +1139,7 @@ class PixelOSLauncherApp(ctk.CTk):
                 "runtime.network.speed=full\n"
                 "showDeviceFrame=no\n"
                 "skin.dynamic=yes\n"
-                "vm.heapSize=512\n"
+                "vm.heapSize=576\n"
             )
 
     # --------------------------------------------------------------------------
@@ -1135,6 +1211,425 @@ class PixelOSLauncherApp(ctk.CTk):
             daemon=True,
         ).start()
 
+    def _sync_gpu_dlls(self, gpu_backend: str, qemu_dir: Path, lib64_dir: Path) -> Path | None:
+        swift_dir = lib64_dir / "gles_swiftshader"
+        angle_dir = lib64_dir / "gles_angle"
+        if gpu_backend == "angle_indirect" and angle_dir.is_dir():
+            if qemu_dir.is_dir():
+                for stale in ("libEGL.dll", "libGLESv2.dll", "libGLES_CM.dll"):
+                    p = qemu_dir / stale
+                    if p.is_file():
+                        try:
+                            p.unlink()
+                        except Exception:
+                            pass
+                for dll_name in ("libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll"):
+                    src_dll = angle_dir / dll_name
+                    if src_dll.is_file():
+                        try:
+                            shutil.copy2(src_dll, qemu_dir / dll_name)
+                        except Exception:
+                            pass
+            return angle_dir
+
+        if qemu_dir.is_dir() and swift_dir.is_dir():
+            stale_angle = qemu_dir / "d3dcompiler_47.dll"
+            if stale_angle.is_file():
+                try:
+                    stale_angle.unlink()
+                except Exception:
+                    pass
+            for dll_name in ("libEGL.dll", "libGLESv2.dll", "libGLES_CM.dll"):
+                src_dll = swift_dir / dll_name
+                if src_dll.is_file():
+                    try:
+                        shutil.copy2(src_dll, qemu_dir / dll_name)
+                    except Exception:
+                        pass
+        return swift_dir if swift_dir.is_dir() else None
+
+    def _run_vm_attempt(
+        self,
+        ramdisk_path: Path,
+        use_ksu: bool,
+        pending_expand: bool,
+        preset: str,
+        w: int,
+        h: int,
+        dpi: int,
+        attempt_cfg: dict,
+        attempt_label: str,
+    ) -> str:
+        env = os.environ.copy()
+        env["ANDROID_SDK_ROOT"] = str(BASE_DIR)
+        env["ANDROID_SDK_HOME"] = str(DATA_DIR)
+        env["ANDROID_AVD_HOME"] = str(AVD_DIR)
+        env["ANDROID_EMULATOR_HOME"] = str(DATA_DIR / ".android")
+        env["ANDROID_EMULATOR_LAUNCHER_DIR"] = str(EMULATOR_DIR)
+        env["ANDROID_EMU_ENABLE_CRASH_REPORTING"] = "0"
+
+        qemu_dir = EMULATOR_DIR / "qemu" / "windows-x86_64"
+        lib64_dir = EMULATOR_DIR / "lib64"
+        qt_lib_dir = lib64_dir / "qt" / "lib"
+        qt_plugins_dir = lib64_dir / "qt" / "plugins"
+        gpu_backend = str(attempt_cfg.get("gpu_backend", "swiftshader_indirect"))
+        active_gles_dir = self._sync_gpu_dlls(gpu_backend, qemu_dir, lib64_dir)
+
+        if qt_plugins_dir.is_dir():
+            env["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(qt_plugins_dir)
+            env["QT_PLUGIN_PATH"] = str(qt_plugins_dir)
+        env["QT_LOGGING_RULES"] = "default.warning=false"
+        env["QT_OPENGL"] = "software"
+        env["QMLSCENE_DEVICE"] = "softwarecontext"
+
+        dll_search_dirs = [
+            str(d) for d in (active_gles_dir, qt_lib_dir, lib64_dir, qemu_dir, EMULATOR_DIR) if d and d.is_dir()
+        ]
+        if dll_search_dirs:
+            env["PATH"] = os.pathsep.join(dll_search_dirs) + os.pathsep + env.get("PATH", "")
+
+        qemu_running = (
+            is_process_running_windows("qemu-system-aarch64.exe")
+            or is_process_running_windows("qemu-system-aarch64-headless.exe")
+        )
+        if sys.platform == "win32" and not qemu_running:
+            avd_run_dirs = {Path(tempfile.gettempdir()) / "avd" / "running"}
+            local_appdata = os.environ.get("LOCALAPPDATA", "")
+            if local_appdata:
+                avd_run_dirs.add(Path(local_appdata) / "Temp" / "avd" / "running")
+            for run_dir in avd_run_dirs:
+                if run_dir.is_dir():
+                    for stale in run_dir.iterdir():
+                        try:
+                            if stale.is_file() or stale.is_symlink():
+                                stale.unlink()
+                        except Exception:
+                            pass
+
+        try:
+            self._run_adb(["start-server"], timeout=10, use_serial=False)
+        except Exception:
+            pass
+
+        api_level = read_rom_api_level()
+        avd_subdir = AVD_DIR / "PixelOS17.avd"
+        enc_key_path = avd_subdir / "encryptionkey.img"
+        if not enc_key_path.is_file():
+            enc_key_path = ROM_DATA_DIR / "encryptionkey.img"
+        cache_img_path = avd_subdir / "cache.img"
+        qemu_profile = str(attempt_cfg.get("qemu_profile", "ranchu_safe"))
+        show_boot_anim = bool(attempt_cfg.get("show_boot_anim", False))
+        show_qemu_window = bool(attempt_cfg.get("show_qemu_window", False))
+        cpu_max = bool(attempt_cfg.get("cpu_max", False))
+        tcg_mode = "multi" if attempt_cfg.get("tcg_mode", "single") == "multi" else "single"
+        verbose_kmsg = bool(attempt_cfg.get("verbose_kmsg", True))
+        selinux_permissive = bool(attempt_cfg.get("selinux_permissive", True))
+
+        qemu_bin = (
+            QEMU_AARCH64_HEADLESS_EXE
+            if (not show_qemu_window and QEMU_AARCH64_HEADLESS_EXE.is_file())
+            else QEMU_AARCH64_EXE
+        )
+
+        if qemu_profile == "ranchu_no_audio":
+            machine_type = "ranchu"
+            feature_flags = (
+                "-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtconsoleLogcat,"
+                "-VirtioWifi,-VirtioVsockPipe,-VirtioInput,-VirtioGpuNativeSync,"
+                "-VirtioMouse,-VirtioTablet,-VirtioDualModeMouse"
+            )
+            no_audio_flag = True
+        elif qemu_profile == "virt_compat":
+            machine_type = "virt"
+            feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput"
+            no_audio_flag = False
+        else:
+            machine_type = "ranchu"
+            feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput"
+            no_audio_flag = False
+
+        dns_server = str(attempt_cfg.get("dns_server", "8.8.8.8,1.1.1.1")).strip() or "8.8.8.8,1.1.1.1"
+        cmd = [
+            str(qemu_bin),
+            "-avd", "PixelOS17",
+            "-sysdir", str(ROM_DATA_DIR),
+            "-kernel", str(ROM_DATA_DIR / "kernel-ranchu"),
+            "-ramdisk", str(ramdisk_path),
+            "-system", str(ROM_DATA_DIR / "system.img"),
+            "-vendor", str(ROM_DATA_DIR / "vendor.img"),
+        ]
+        if enc_key_path.is_file():
+            cmd.extend(["-encryption-key", str(enc_key_path)])
+        cmd.extend(["-data", str(ROM_DATA_DIR / "userdata.img")])
+        if cache_img_path.is_file():
+            cmd.extend(["-cache", str(cache_img_path)])
+        else:
+            cmd.append("-no-cache")
+        cmd.extend([
+            "-cores", str(attempt_cfg["cpu_cores"]),
+            "-memory", str(attempt_cfg["ram_mb"]),
+            "-gpu", gpu_backend,
+            "-accel", "off",
+            "-feature", feature_flags,
+            "-dns-server", dns_server,
+            "-no-snapshot",
+            "-no-snapshot-save",
+            "-no-snapshot-load",
+            "-show-kernel",
+        ])
+        if verbose_kmsg:
+            cmd.append("-verbose")
+        if selinux_permissive:
+            cmd.extend(["-selinux", "permissive"])
+        if no_audio_flag:
+            cmd.append("-no-audio")
+        if not show_boot_anim:
+            cmd.append("-no-boot-anim")
+        if not show_qemu_window:
+            cmd.append("-no-window")
+        if preset != "Native / Default":
+            cmd.extend(["-skin", f"{w}x{h}"])
+        cmd.extend(["-qemu", "-machine", f"type={machine_type}"])
+        if cpu_max:
+            cmd.extend(["-cpu", "max"])
+        cmd.extend(["-accel", f"tcg,thread={tcg_mode}", "-no-reboot"])
+
+        self._log(
+            f"[{attempt_label}] Khởi chạy {qemu_bin.name} (API {api_level}, {attempt_cfg['cpu_cores']} nhân, {attempt_cfg['ram_mb']} MB, "
+            f"ramdisk={ramdisk_path.name}, machine={machine_type}, cpu={'max' if cpu_max else 'cortex-a57'}, "
+            f"tcg={tcg_mode}, gpu={gpu_backend}, profile={qemu_profile}, "
+            f"selinux={'permissive' if selinux_permissive else 'enforcing'})"
+        )
+        boot_log_path = DATA_DIR / "last_emulator_boot.log"
+        recent_lines: deque[str] = deque(maxlen=120)
+        last_milestone = {"line": ""}
+        fatal_err = {"msg": ""}
+        fatal_event = threading.Event()
+        stage_ts: dict[str, float | None] = {"audit_1403": None, "second_stage": None}
+
+        self.emulator_proc = subprocess.Popen(
+            cmd,
+            cwd=str(EMULATOR_DIR),
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+        self.job_guard.assign(self.emulator_proc)
+
+        def _drain_emu_output(proc: subprocess.Popen) -> None:
+            keywords = (
+                "fatal", "panic", "error", "warning |", "linux version",
+                "first_stage", "first stage", "second stage", "init:",
+                "kernel command line", "freeing unused", "ueventd",
+                "selinux", "secilc", "apexd", "bootanim", "adbd", "mounted",
+                "androidboot", "bootconfig", "zygote", "el0_da", "el0_undef",
+                "audit: type=1403", "failed to read vbmeta", "realpath failed",
+                "unable to open selinux policy",
+            )
+            verbose_stream_markers = (
+                "init:", "first stage", "first_stage", "second stage",
+                "kernel command line", "freeing unused", "ueventd",
+                "selinux", "secilc", "apexd", "bootanim", "adbd", "zygote",
+                "androidboot", "bootconfig", "audit: type=1403",
+                "failed to read vbmeta", "realpath failed", "unable to open selinux policy",
+                "el0_da", "el0_undef", "attempted to kill init",
+            )
+            fatal_patterns = (
+                "pci bus not available",
+                "unsupported machine type",
+                "invalid machine type",
+                "kernel panic - not syncing",
+                "fatal |",
+            )
+            panic_trigger_patterns = (
+                "internal error:",
+                "unable to handle kernel",
+                "oops - cfi",
+                "kernel panic",
+                "attempted to kill init",
+                "el0_da",
+                "el0_undef",
+            )
+            panic_capture_left = 0
+            panic_summary = ""
+            try:
+                with open(boot_log_path, "w", encoding="utf-8", errors="replace") as lf:
+                    if proc.stdout is None:
+                        return
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip("\r\n")
+                        lf.write(line + "\n")
+                        lf.flush()
+                        if not line.strip():
+                            continue
+                        recent_lines.append(line)
+                        low = line.lower()
+
+                        if ("audit: type=1403" in low or "loading selinux policy" in low) and stage_ts["audit_1403"] is None:
+                            stage_ts["audit_1403"] = time.monotonic()
+                        if "second stage started" in low or "init second stage" in low or "adbd" in low:
+                            stage_ts["second_stage"] = time.monotonic()
+
+                        if any(p in low for p in panic_trigger_patterns):
+                            self._log(f"[QEMU] {line[:180]}")
+                            if not panic_summary or "kernel panic" in low or "attempted to kill init" in low:
+                                panic_summary = line[:220]
+                            if panic_capture_left == 0:
+                                panic_capture_left = 40
+                        elif panic_capture_left > 0:
+                            panic_capture_left -= 1
+                            self._log(f"[QEMU] {line[:180]}")
+                            if panic_capture_left == 0 and not fatal_event.is_set():
+                                fatal_err["msg"] = fatal_err["msg"] or panic_summary or line[:220]
+                                fatal_event.set()
+                        if any(p in low for p in fatal_patterns) and not fatal_event.is_set():
+                            if not fatal_err["msg"] or "kernel panic" in low:
+                                fatal_err["msg"] = line[:220]
+                            if "kernel panic" not in low:
+                                fatal_event.set()
+                        if any(k in low for k in keywords):
+                            last_milestone["line"] = line[:140]
+                            should_stream = any(
+                                k in low
+                                for k in ("fatal", "panic", "error", "first_stage", "second stage", "adbd", "audit: type=1403", "failed to read vbmeta", "realpath failed")
+                            )
+                            if verbose_kmsg and any(m in low for m in verbose_stream_markers):
+                                should_stream = True
+                            if (
+                                should_stream
+                                and panic_capture_left == 0
+                                and not any(p in low for p in panic_trigger_patterns)
+                            ):
+                                self._log(f"[QEMU] {line[:180]}")
+                        if "kernel panic - not syncing" in low and not fatal_event.is_set():
+                            def _delayed_fatal(msg: str = line[:220]) -> None:
+                                time.sleep(0.8)
+                                if not fatal_event.is_set():
+                                    fatal_err["msg"] = fatal_err["msg"] or msg
+                                    fatal_event.set()
+                            threading.Thread(target=_delayed_fatal, daemon=True).start()
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain_emu_output, args=(self.emulator_proc,), daemon=True).start()
+
+        adb_ready = False
+        for tick in range(360):
+            if self.stop_requested.is_set():
+                return "stopped"
+
+            # Detect post-SELinux second_stage init stall (common with TCG multi-thread / virt conflict / LKM mismatch)
+            t_1403 = stage_ts["audit_1403"]
+            if t_1403 is not None and stage_ts["second_stage"] is None:
+                if time.monotonic() - t_1403 >= 30.0:
+                    raise RuntimeError(
+                        "STALL_AFTER_1403: QEMU bị treo >30s sau 'audit: type=1403' (init second_stage không khởi chạy; "
+                        "thường do -accel tcg,thread=multi hoặc hook KernelSU)."
+                    )
+
+            if fatal_event.is_set():
+                time.sleep(0.4)
+                tail = " | ".join(list(recent_lines)[-20:])
+                tail_low = (fatal_err["msg"] + " " + tail).lower()
+                hint = ""
+                if "secilc" in tail_low or "unable to open selinux policy" in tail_low:
+                    hint = (
+                        " | Gợi ý: /system/bin/secilc trên GSI lỗi SIGSEGV khi tự compile SEPolicy. "
+                        "Hãy rebuild bản portable mới nhất (CI đã precompile sẵn precompiled_sepolicy + đồng bộ .sha256)."
+                    )
+                elif "vbmeta" in tail_low or "/dev/block/by-name/super" in tail_low:
+                    hint = (
+                        " | Gợi ý: init không thấy phân vùng vbmeta/super do lệch slot virtio_mmio "
+                        "(androidboot.boot_devices). Kiểm tra avd/PixelOS17.avd/encryptionkey.img."
+                    )
+                elif "attempted to kill init" in tail_low or "el0_da" in tail_low or "el0_undef" in tail_low:
+                    hint = (
+                        " | Gợi ý: init userspace crash (EL0). Hãy giữ 'Ranchu An Toàn', TCG Single-Thread, "
+                        "SELinux Permissive, hoặc thử 'Boot Thường (Stock)'."
+                    )
+                elif use_ksu and ("panic" in tail_low or "cfi" in tail_low):
+                    hint = " | Gợi ý: thử chuyển sang 'Boot Thường (Stock / No-KSU)' hoặc dùng 'Ranchu An Toàn'."
+                raise RuntimeError(f"QEMU lỗi khởi động: {fatal_err['msg']}{hint}")
+            if self.emulator_proc.poll() is not None:
+                tail = " | ".join(list(recent_lines)[-8:])
+                raise RuntimeError(f"Emulator thoát sớm (code={self.emulator_proc.returncode}): {tail[-400:]}")
+            serial, saw_offline = self._detect_emulator_serial()
+            if serial:
+                self.active_adb_serial = serial
+                adb_ready = True
+                break
+            if tick > 0 and tick % 20 == 0:
+                if saw_offline:
+                    try:
+                        self._run_adb(["reconnect", "offline"], timeout=5, use_serial=False)
+                    except Exception:
+                        pass
+                hint = f" | {last_milestone['line']}" if last_milestone["line"] else ""
+                self._log(f"[BOOT] Đang chờ ADB ({tick}s/360s)...{hint}")
+            time.sleep(1.0)
+
+        if not adb_ready:
+            tail = " | ".join(list(recent_lines)[-6:])
+            raise RuntimeError(
+                f"Hết thời gian chờ ADB nhận diện thiết bị ảo (360s). Xem {boot_log_path}. Log cuối: {tail[-320:]}"
+            )
+
+        self._set_state("starting_services", "TRẠNG THÁI: ĐANG KHỞI ĐỘNG ANDROID SERVICES...", "#38BDF8")
+        self._log(f"ADB đã kết nối ({self.active_adb_serial}). Đang chờ sys.boot_completed=1...")
+
+        booted = False
+        for tick in range(320):
+            if self.stop_requested.is_set() or (self.emulator_proc and self.emulator_proc.poll() is not None):
+                return "stopped"
+            res = self._run_adb(["shell", "getprop", "sys.boot_completed"], timeout=6)
+            if res.returncode == 0 and res.stdout.strip() == "1":
+                booted = True
+                break
+            if tick > 0 and tick % 20 == 0:
+                self._log(f"[BOOT] Đang khởi động Android ART/SystemServer ({int(tick * 1.5)}s)...")
+            time.sleep(1.5)
+
+        if not booted:
+            raise RuntimeError("Android không hoàn tất boot trong thời gian quy định (480s).")
+
+        elapsed = time.monotonic() - (self.boot_start_time or time.monotonic())
+        self._log(f"Boot hoàn tất sau {elapsed:.1f} giây!")
+        self._set_state("ready", f"TRẠNG THÁI: SẴN SÀNG ({elapsed:.1f}s)", "#22C55E")
+
+        # Execute Post-Boot Automations
+        if pending_expand:
+            self._perform_online_userdata_resize()
+
+        if use_ksu:
+            if KSU_APK.is_file():
+                pm_check = self._run_adb(["shell", "pm", "path", "me.weishu.kernelsu"], timeout=10)
+                if "package:" not in pm_check.stdout:
+                    self._log("Đang cài đặt KernelSU Manager (tools/apk/KernelSU.apk)...")
+                    inst = self._run_adb(["install", "-r", "-d", str(KSU_APK)], timeout=60)
+                    self._log("Cài KernelSU.apk: " + ("Thành công" if inst.returncode == 0 else inst.stderr.strip()))
+            su_res = self._run_adb(["shell", "su", "-c", "id"], timeout=8)
+            if su_res.returncode == 0 and "uid=0" in (su_res.stdout or ""):
+                self._log(f"[KernelSU] Root LKM hoạt động chuẩn: {su_res.stdout.strip()}")
+            else:
+                self._log("[KernelSU] Đã nạp LKM; hãy mở KernelSU Manager trong VM để cấp quyền root cho ADB shell khi cần.")
+
+        if preset != "Native / Default":
+            self._run_adb(["shell", "wm", "size", f"{w}x{h}"], timeout=10)
+            self._run_adb(["shell", "wm", "density", str(dpi)], timeout=10)
+            self._log(f"Đã áp dụng độ phân giải {w}x{h} @ {dpi} DPI.")
+
+        if attempt_cfg.get("ui_boost", True):
+            self._apply_ui_boost()
+
+        if attempt_cfg.get("auto_scrcpy", True):
+            self._launch_scrcpy_worker()
+
+        return "ready"
+
     def _vm_worker(
         self,
         ramdisk_path: Path,
@@ -1145,363 +1640,66 @@ class PixelOSLauncherApp(ctk.CTk):
         h: int,
         dpi: int,
     ) -> None:
+        primary_cfg = dict(self.cfg)
         try:
-            env = os.environ.copy()
-            env["ANDROID_SDK_ROOT"] = str(BASE_DIR)
-            env["ANDROID_SDK_HOME"] = str(DATA_DIR)
-            env["ANDROID_AVD_HOME"] = str(AVD_DIR)
-            env["ANDROID_EMULATOR_HOME"] = str(DATA_DIR / ".android")
-            env["ANDROID_EMULATOR_LAUNCHER_DIR"] = str(EMULATOR_DIR)
-            env["ANDROID_EMU_ENABLE_CRASH_REPORTING"] = "0"
-
-            qemu_dir = EMULATOR_DIR / "qemu" / "windows-x86_64"
-            lib64_dir = EMULATOR_DIR / "lib64"
-            qt_lib_dir = lib64_dir / "qt" / "lib"
-            qt_plugins_dir = lib64_dir / "qt" / "plugins"
-            swift_dir = lib64_dir / "gles_swiftshader"
-
-            if qt_plugins_dir.is_dir():
-                env["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(qt_plugins_dir)
-                env["QT_PLUGIN_PATH"] = str(qt_plugins_dir)
-            env["QT_LOGGING_RULES"] = "default.warning=false"
-            env["QT_OPENGL"] = "software"
-            env["QMLSCENE_DEVICE"] = "softwarecontext"
-
-            dll_search_dirs = [str(d) for d in (swift_dir, qt_lib_dir, lib64_dir, qemu_dir, EMULATOR_DIR) if d.is_dir()]
-            if dll_search_dirs:
-                env["PATH"] = os.pathsep.join(dll_search_dirs) + os.pathsep + env.get("PATH", "")
-
-            if qemu_dir.is_dir() and swift_dir.is_dir():
-                for dll_name in ("libEGL.dll", "libGLESv2.dll", "libGLES_CM.dll"):
-                    src_dll = swift_dir / dll_name
-                    if src_dll.is_file():
-                        try:
-                            shutil.copy2(src_dll, qemu_dir / dll_name)
-                        except Exception:
-                            pass
-
-            qemu_running = (
-                is_process_running_windows("qemu-system-aarch64.exe")
-                or is_process_running_windows("qemu-system-aarch64-headless.exe")
+            self._run_vm_attempt(
+                ramdisk_path, use_ksu, pending_expand, preset, w, h, dpi, primary_cfg, "PRIMARY"
             )
-            if sys.platform == "win32" and not qemu_running:
-                avd_run_dirs = {Path(tempfile.gettempdir()) / "avd" / "running"}
-                local_appdata = os.environ.get("LOCALAPPDATA", "")
-                if local_appdata:
-                    avd_run_dirs.add(Path(local_appdata) / "Temp" / "avd" / "running")
-                for run_dir in avd_run_dirs:
-                    if run_dir.is_dir():
-                        for stale in run_dir.iterdir():
-                            try:
-                                if stale.is_file() or stale.is_symlink():
-                                    stale.unlink()
-                            except Exception:
-                                pass
-
-            try:
-                self._run_adb(["start-server"], timeout=10, use_serial=False)
-            except Exception:
-                pass
-
-            api_level = read_rom_api_level()
-            avd_subdir = AVD_DIR / "PixelOS17.avd"
-            enc_key_path = avd_subdir / "encryptionkey.img"
-            if not enc_key_path.is_file():
-                enc_key_path = ROM_DATA_DIR / "encryptionkey.img"
-            cache_img_path = avd_subdir / "cache.img"
-            qemu_profile = self.cfg.get("qemu_profile", "virt_minimal")
-            show_boot_anim = bool(self.cfg.get("show_boot_anim", False))
-            show_qemu_window = bool(self.cfg.get("show_qemu_window", False))
-            cpu_max = bool(self.cfg.get("cpu_max", True))
-            verbose_kmsg = bool(self.cfg.get("verbose_kmsg", True))
-            selinux_permissive = bool(self.cfg.get("selinux_permissive", True))
-
-            qemu_bin = (
-                QEMU_AARCH64_HEADLESS_EXE
-                if (not show_qemu_window and QEMU_AARCH64_HEADLESS_EXE.is_file())
-                else QEMU_AARCH64_EXE
-            )
-
-            if qemu_profile == "ranchu_no_audio":
-                machine_type = "ranchu"
-                feature_flags = (
-                    "-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtconsoleLogcat,"
-                    "-VirtioWifi,-VirtioVsockPipe,-VirtioInput,-VirtioGpuNativeSync,"
-                    "-VirtioMouse,-VirtioTablet,-VirtioDualModeMouse"
-                )
-                no_audio_flag = True
-            elif qemu_profile == "virt_standard":
-                machine_type = "virt"
-                feature_flags = "-WindowsHypervisorPlatform,-Vulkan"
-                no_audio_flag = False
-            else:
-                machine_type = "virt"
-                feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput"
-                no_audio_flag = False
-
-            dns_server = str(self.cfg.get("dns_server", "8.8.8.8,1.1.1.1")).strip() or "8.8.8.8,1.1.1.1"
-            cmd = [
-                str(qemu_bin),
-                "-avd", "PixelOS17",
-                "-sysdir", str(ROM_DATA_DIR),
-                "-kernel", str(ROM_DATA_DIR / "kernel-ranchu"),
-                "-ramdisk", str(ramdisk_path),
-                "-system", str(ROM_DATA_DIR / "system.img"),
-                "-vendor", str(ROM_DATA_DIR / "vendor.img"),
-            ]
-            if enc_key_path.is_file():
-                cmd.extend(["-encryption-key", str(enc_key_path)])
-            cmd.extend(["-data", str(ROM_DATA_DIR / "userdata.img")])
-            if cache_img_path.is_file():
-                cmd.extend(["-cache", str(cache_img_path)])
-            else:
-                cmd.append("-no-cache")
-            cmd.extend([
-                "-cores", str(self.cfg["cpu_cores"]),
-                "-memory", str(self.cfg["ram_mb"]),
-                "-gpu", "swiftshader_indirect",
-                "-accel", "off",
-                "-feature", feature_flags,
-                "-dns-server", dns_server,
-                "-no-snapshot",
-                "-no-snapshot-save",
-                "-no-snapshot-load",
-                "-show-kernel",
-            ])
-            if verbose_kmsg:
-                cmd.append("-verbose")
-            if selinux_permissive:
-                cmd.extend(["-selinux", "permissive"])
-            if no_audio_flag:
-                cmd.append("-no-audio")
-            if not show_boot_anim:
-                cmd.append("-no-boot-anim")
-            if not show_qemu_window:
-                cmd.append("-no-window")
-            if preset != "Native / Default":
-                cmd.extend(["-skin", f"{w}x{h}"])
-            cmd.extend(["-qemu", "-machine", f"type={machine_type}"])
-            if cpu_max:
-                cmd.extend(["-cpu", "max"])
-            cmd.extend(["-accel", "tcg,thread=multi", "-no-reboot"])
-
-            self._log(
-                f"Khởi chạy {qemu_bin.name} (API {api_level}, {self.cfg['cpu_cores']} nhân, {self.cfg['ram_mb']} MB, "
-                f"ramdisk={ramdisk_path.name}, machine={machine_type}, cpu={'max' if cpu_max else 'default'}, "
-                f"profile={qemu_profile}, selinux={'permissive' if selinux_permissive else 'enforcing'}, "
-                f"verbose={'ON' if verbose_kmsg else 'OFF'}, bootanim={'ON' if show_boot_anim else 'OFF'})"
-            )
-            boot_log_path = DATA_DIR / "last_emulator_boot.log"
-            recent_lines: deque[str] = deque(maxlen=120)
-            last_milestone = {"line": ""}
-            fatal_err = {"msg": ""}
-            fatal_event = threading.Event()
-
-            self.emulator_proc = subprocess.Popen(
-                cmd,
-                cwd=str(EMULATOR_DIR),
-                env=env,
-                creationflags=CREATE_NO_WINDOW,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                bufsize=1,
-            )
-            self.job_guard.assign(self.emulator_proc)
-
-            def _drain_emu_output(proc: subprocess.Popen) -> None:
-                keywords = (
-                    "fatal", "panic", "error", "warning |", "linux version",
-                    "first_stage", "first stage", "second stage", "init:",
-                    "kernel command line", "freeing unused", "ueventd",
-                    "selinux", "secilc", "apexd", "bootanim", "adbd", "mounted",
-                    "androidboot", "bootconfig", "zygote", "el0_da", "el0_undef",
-                    "failed to read vbmeta", "realpath failed", "unable to open selinux policy",
-                )
-                verbose_stream_markers = (
-                    "init:", "first stage", "first_stage", "second stage",
-                    "kernel command line", "freeing unused", "ueventd",
-                    "selinux", "secilc", "apexd", "bootanim", "adbd", "zygote",
-                    "androidboot", "bootconfig", "failed to read vbmeta",
-                    "realpath failed", "unable to open selinux policy",
-                    "el0_da", "el0_undef", "attempted to kill init",
-                )
-                fatal_patterns = (
-                    "pci bus not available",
-                    "unsupported machine type",
-                    "invalid machine type",
-                    "kernel panic - not syncing",
-                    "fatal |",
-                )
-                panic_trigger_patterns = (
-                    "internal error:",
-                    "unable to handle kernel",
-                    "oops - cfi",
-                    "kernel panic",
-                    "attempted to kill init",
-                    "el0_da",
-                    "el0_undef",
-                )
-                panic_capture_left = 0
-                panic_summary = ""
-                try:
-                    with open(boot_log_path, "w", encoding="utf-8", errors="replace") as lf:
-                        if proc.stdout is None:
-                            return
-                        for raw_line in proc.stdout:
-                            line = raw_line.rstrip("\r\n")
-                            lf.write(line + "\n")
-                            lf.flush()
-                            if not line.strip():
-                                continue
-                            recent_lines.append(line)
-                            low = line.lower()
-                            if any(p in low for p in panic_trigger_patterns):
-                                self._log(f"[QEMU] {line[:180]}")
-                                if not panic_summary or "kernel panic" in low or "attempted to kill init" in low:
-                                    panic_summary = line[:220]
-                                if panic_capture_left == 0:
-                                    panic_capture_left = 40
-                            elif panic_capture_left > 0:
-                                panic_capture_left -= 1
-                                self._log(f"[QEMU] {line[:180]}")
-                                if panic_capture_left == 0 and not fatal_event.is_set():
-                                    fatal_err["msg"] = fatal_err["msg"] or panic_summary or line[:220]
-                                    fatal_event.set()
-                            if any(p in low for p in fatal_patterns) and not fatal_event.is_set():
-                                if not fatal_err["msg"] or "kernel panic" in low:
-                                    fatal_err["msg"] = line[:220]
-                                if "kernel panic" not in low:
-                                    fatal_event.set()
-                            if any(k in low for k in keywords):
-                                last_milestone["line"] = line[:140]
-                                should_stream = any(
-                                    k in low
-                                    for k in ("fatal", "panic", "error", "first_stage", "adbd", "failed to read vbmeta", "realpath failed")
-                                )
-                                if verbose_kmsg and any(m in low for m in verbose_stream_markers):
-                                    should_stream = True
-                                if (
-                                    should_stream
-                                    and panic_capture_left == 0
-                                    and not any(p in low for p in panic_trigger_patterns)
-                                ):
-                                    self._log(f"[QEMU] {line[:180]}")
-                            if "kernel panic - not syncing" in low and not fatal_event.is_set():
-                                def _delayed_fatal(msg: str = line[:220]) -> None:
-                                    time.sleep(0.8)
-                                    if not fatal_event.is_set():
-                                        fatal_err["msg"] = fatal_err["msg"] or msg
-                                        fatal_event.set()
-                                threading.Thread(target=_delayed_fatal, daemon=True).start()
-                except Exception:
-                    pass
-
-            threading.Thread(target=_drain_emu_output, args=(self.emulator_proc,), daemon=True).start()
-
-            # Wait up to 360s for ADB device (ARM64 TCG cold boot on i5-3475S takes ~2-4 mins)
-            adb_ready = False
-            for tick in range(360):
-                if self.stop_requested.is_set():
-                    return
-                if fatal_event.is_set():
-                    time.sleep(0.4)
-                    tail = " | ".join(list(recent_lines)[-20:])
-                    tail_low = (fatal_err["msg"] + " " + tail).lower()
-                    hint = ""
-                    if "secilc" in tail_low or "unable to open selinux policy" in tail_low:
-                        hint = (
-                            " | Gợi ý: /system/bin/secilc trên GSI lỗi SIGSEGV khi tự compile SEPolicy. "
-                            "Hãy rebuild bản portable mới nhất (CI đã precompile sẵn precompiled_sepolicy + đồng bộ .sha256)."
-                        )
-                    elif "vbmeta" in tail_low or "/dev/block/by-name/super" in tail_low:
-                        hint = (
-                            " | Gợi ý: init không thấy phân vùng vbmeta/super do lệch slot virtio_mmio "
-                            "(androidboot.boot_devices). Kiểm tra avd/PixelOS17.avd/encryptionkey.img "
-                            "và dùng hồ sơ 'Virt Tối Giản'."
-                        )
-                    elif "attempted to kill init" in tail_low or "el0_da" in tail_low or "el0_undef" in tail_low:
-                        hint = (
-                            " | Gợi ý: init userspace crash (EL0). Hãy bật '-cpu max', chọn hồ sơ "
-                            "'Virt Tối Giản', giữ SELinux Permissive, thử 'Boot Thường (Stock)', "
-                            "và dùng bản build API 37.0 (GKI 6.12) khớp ABI Android 17 của GSI."
-                        )
-                    elif use_ksu and ("panic" in tail_low or "cfi" in tail_low):
-                        hint = " | Gợi ý: thử chuyển sang 'Boot Thường (Stock / No-KSU)', chọn 'Virt Tối Giản', hoặc rebuild với GKI khớp API GSI."
-                    raise RuntimeError(f"QEMU lỗi khởi động: {fatal_err['msg']}{hint}")
-                if self.emulator_proc.poll() is not None:
-                    tail = " | ".join(list(recent_lines)[-8:])
-                    raise RuntimeError(f"Emulator thoát sớm (code={self.emulator_proc.returncode}): {tail[-400:]}")
-                serial, saw_offline = self._detect_emulator_serial()
-                if serial:
-                    self.active_adb_serial = serial
-                    adb_ready = True
-                    break
-                if tick > 0 and tick % 20 == 0:
-                    if saw_offline:
-                        try:
-                            self._run_adb(["reconnect", "offline"], timeout=5, use_serial=False)
-                        except Exception:
-                            pass
-                    hint = f" | {last_milestone['line']}" if last_milestone["line"] else ""
-                    self._log(f"[BOOT] Đang chờ ADB ({tick}s/360s)...{hint}")
-                time.sleep(1.0)
-
-            if not adb_ready:
-                tail = " | ".join(list(recent_lines)[-6:])
-                raise RuntimeError(
-                    f"Hết thời gian chờ ADB nhận diện thiết bị ảo (360s). Xem {boot_log_path}. Log cuối: {tail[-320:]}"
-                )
-
-            self._set_state("starting_services", "TRẠNG THÁI: ĐANG KHỞI ĐỘNG ANDROID SERVICES...", "#38BDF8")
-            self._log(f"ADB đã kết nối ({self.active_adb_serial}). Đang chờ sys.boot_completed=1...")
-
-            booted = False
-            for tick in range(320):
-                if self.stop_requested.is_set() or (self.emulator_proc and self.emulator_proc.poll() is not None):
-                    return
-                res = self._run_adb(["shell", "getprop", "sys.boot_completed"], timeout=6)
-                if res.returncode == 0 and res.stdout.strip() == "1":
-                    booted = True
-                    break
-                if tick > 0 and tick % 20 == 0:
-                    self._log(f"[BOOT] Đang khởi động Android ART/SystemServer ({int(tick * 1.5)}s)...")
-                time.sleep(1.5)
-
-            if not booted:
-                raise RuntimeError("Android không hoàn tất boot trong thời gian quy định (480s).")
-
-            elapsed = time.monotonic() - (self.boot_start_time or time.monotonic())
-            self._log(f"Boot hoàn tất sau {elapsed:.1f} giây!")
-            self._set_state("ready", f"TRẠNG THÁI: SẴN SÀNG ({elapsed:.1f}s)", "#22C55E")
-
-            # Execute Post-Boot Automations
-            if pending_expand:
-                self._perform_online_userdata_resize()
-
-            if use_ksu and KSU_APK.is_file():
-                pm_check = self._run_adb(["shell", "pm", "path", "me.weishu.kernelsu"], timeout=10)
-                if "package:" not in pm_check.stdout:
-                    self._log("Đang cài đặt KernelSU Manager (tools/apk/KernelSU.apk)...")
-                    inst = self._run_adb(["install", "-r", "-d", str(KSU_APK)], timeout=60)
-                    self._log("Cài KernelSU.apk: " + ("Thành công" if inst.returncode == 0 else inst.stderr.strip()))
-
-            if preset != "Native / Default":
-                self._run_adb(["shell", "wm", "size", f"{w}x{h}"], timeout=10)
-                self._run_adb(["shell", "wm", "density", str(dpi)], timeout=10)
-                self._log(f"Đã áp dụng độ phân giải {w}x{h} @ {dpi} DPI.")
-
-            if self.cfg.get("ui_boost", True):
-                self._apply_ui_boost()
-
-            if self.cfg.get("auto_scrcpy", True):
-                self._launch_scrcpy_worker()
-
+            return
         except Exception as exc:
             if self.emulator_proc and self.emulator_proc.poll() is None:
                 kill_process_tree(self.emulator_proc.pid)
                 self.emulator_proc = None
+
+            auto_fallback = bool(self.cfg.get("auto_fallback", True)) and not self.stop_requested.is_set()
+            stock_ramdisk = ROM_DATA_DIR / "ramdisk_stock.img"
+            is_already_safest = (
+                primary_cfg.get("qemu_profile") == "ranchu_safe"
+                and primary_cfg.get("tcg_mode", "single") == "single"
+                and not bool(primary_cfg.get("cpu_max", False))
+                and not use_ksu
+            )
+
+            if auto_fallback and not is_already_safest:
+                self._log(f"[AUTO-FALLBACK] Phát hiện lỗi/treo ({exc}). Đang dọn dẹp và thử lại tự động ở Chế Độ An Toàn...")
+                fallback_cfg = dict(primary_cfg)
+                fallback_cfg["qemu_profile"] = "ranchu_safe"
+                fallback_cfg["tcg_mode"] = "single"
+                fallback_cfg["cpu_max"] = False
+                fallback_ramdisk = ramdisk_path
+                fallback_ksu = use_ksu
+
+                # On STALL_AFTER_1403 or KSU-specific crash, keep Stock ramdisk as cleanest safe baseline
+                if use_ksu and stock_ramdisk.is_file() and (
+                    "STALL_AFTER_1403" in str(exc)
+                    or primary_cfg.get("tcg_mode", "single") == "single"
+                ):
+                    fallback_ramdisk = stock_ramdisk
+                    fallback_ksu = False
+                    self._log("[AUTO-FALLBACK] Chuyển ramdisk sang Stock (ramdisk_stock.img) + Ranchu Single-Thread để đảm bảo vào Android.")
+
+                self.boot_start_time = time.monotonic()
+                self._set_state("booting_kernel", "TRẠNG THÁI: FALLBACK SAFE MODE...", "#F59E0B")
+                time.sleep(1.5)
+                try:
+                    self._run_vm_attempt(
+                        fallback_ramdisk,
+                        fallback_ksu,
+                        pending_expand and fallback_ksu,
+                        preset,
+                        w,
+                        h,
+                        dpi,
+                        fallback_cfg,
+                        "SAFE-FALLBACK",
+                    )
+                    return
+                except Exception as fb_exc:
+                    if self.emulator_proc and self.emulator_proc.poll() is None:
+                        kill_process_tree(self.emulator_proc.pid)
+                        self.emulator_proc = None
+                    exc = fb_exc
+
             self._log(f"[LỖI VM] {exc}")
             self._set_state("error", "TRẠNG THÁI: LỖI KHỞI CHẠY", "#EF4444")
             self.ui_queue.put(("btn_state", ("Khởi Chạy VM", "#2563EB", "#1D4ED8")))
@@ -1632,7 +1830,7 @@ class PixelOSLauncherApp(ctk.CTk):
             self.job_guard.assign(self.scrcpy_proc)
             audio_tag = "Audio: OFF" if no_audio else "Audio: ON"
             self.ui_queue.put(("scrcpy_status", (f"Scrcpy: Đang kết nối (DX11 · {audio_tag})", "#22C55E")))
-            self._log(f"Đã mở Scrcpy tối ưu cho Intel HD 2500 (--render-driver=direct3d --video-codec=h264, {audio_tag}).")
+            self._log(f"Đã mở Scrcpy tối ưu cho Intel HD 4000 0x0162 (--render-driver=direct3d --video-codec=h264, {audio_tag}).")
         except Exception as exc:
             self._log(f"[SCRCPY] Lỗi khởi chạy: {exc}")
 

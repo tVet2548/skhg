@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
 Resolves and prepares Windows x64 Portable VM components:
-1. Pinned Android Emulator v32.1.15 (Build 10696886) with v31.3.15 fallback
-   (verified HTTP 200, ARM64 TCG support + SwiftShader DLLs copied into QEMU folder)
+1. Pinned Android Emulator v37.3.10 / v32.1.15 with v31.3.15 fallback
+   (verified HTTP 200, ARM64 TCG support + SwiftShader/ANGLE DLL paths checked)
 2. Latest Windows platform-tools (placed under emulator/platform-tools/adb.exe)
-3. Official AOSP ARM64 (arm64-v8a) system image into rom_data/ with a GKI kernel whose
-   exact KMI matches an available prebuilt LKM module in official tiann/KernelSU releases
-4. Extracts & patches vendor/ramdisk (strips conflicting product/system_ext mounts,
-   relocates init.ranchu.adb.setup.sh -> /vendor/bin with SELinux xattr, enables ADB props),
-   assembles GPT+AVB(disabled)+super rom_data/system.img + GPT rom_data/vendor.img,
-   and writes matching API-level SDK skeleton (omitting VerifiedBootParams.textproto).
+3. Two supported build modes (--vm-mode):
+   - pixelos-gsi: Extracts ONLY kernel-ranchu, ramdisk.img, vendor.img, encryptionkey.img,
+     advancedFeatures.ini (plus temporary system_dlkm/vendor_dlkm/system_ext ADB scripts) from
+     Pure Android AOSP (aosp-default prioritized), patches vendor/ramdisk, precompiles
+     SELinux policy (secilc 3.10), builds GPT+AVB0(flags=3)+super with user's MysticGSI
+     system.img, and omits VerifiedBootParams.textproto.
+   - google-a17-pure: Keeps full official Google Android 17 branch (system.img, vendor.img,
+     kernel-ranchu, ramdisk_stock.img, VerifiedBootParams.textproto) untouched, generates
+     <=2GB sparse userdata.img + cache.img, and preserves VerifiedBootParams.textproto.
+4. Verifies exact KMI + vermagic match for tiann/KernelSU LKM triple (.ko, ksud, KernelSU.apk).
 """
 from __future__ import annotations
 
@@ -58,8 +62,8 @@ REPO_XML_URLS = [
 ]
 REPO_BASE = "https://dl.google.com/android/repository/"
 
-SYSIMG_SOURCES = [
-    (
+SYSIMG_SOURCE_MAP = {
+    "aosp-default": (
         "aosp-default",
         "https://dl.google.com/android/repository/sys-img/android/",
         [
@@ -67,7 +71,7 @@ SYSIMG_SOURCES = [
             "https://dl.google.com/android/repository/sys-img/android/sys-img2-1.xml",
         ],
     ),
-    (
+    "google-apis": (
         "google-apis",
         "https://dl.google.com/android/repository/sys-img/google_apis/",
         [
@@ -75,8 +79,9 @@ SYSIMG_SOURCES = [
             "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-1.xml",
         ],
     ),
-]
+}
 KSU_RELEASES_API = "https://api.github.com/repos/tiann/KernelSU/releases?per_page=20"
+KSU_RELEASE_TAG_API = "https://api.github.com/repos/tiann/KernelSU/releases/tags/{tag}"
 
 
 def fetch_bytes(url: str, headers: dict | None = None) -> bytes:
@@ -290,11 +295,79 @@ def extract_kmi_from_kernel(kernel_path: str) -> str:
     raise RuntimeError(f"Failed to extract GKI KMI string from {kernel_path}")
 
 
-def fetch_official_ksu_assets(kmi: str) -> dict | None:
+def _match_ksu_release_assets(rel: dict, kmi: str) -> dict | None:
+    if rel.get("draft") or rel.get("prerelease"):
+        return None
+    assets = rel.get("assets", [])
+    ko_asset = None
+    ksud_asset = None
+    apk_asset = None
+    for a in assets:
+        name = a.get("name", "")
+        if (
+            name.endswith("_kernelsu.ko")
+            and "x86_64" not in name
+            and "riscv64" not in name
+            and (
+                name == f"{kmi}_kernelsu.ko"
+                or name.startswith(f"lkm-aarch64-{kmi}_")
+                or name.startswith(f"lkm-aarch64-{kmi}-")
+                or re.search(rf"(^|[^0-9]){re.escape(kmi)}([^0-9]|$)", name)
+            )
+        ):
+            if ko_asset is None or "aarch64" in name or "arm64" in name:
+                ko_asset = a
+        elif (
+            "ksud" in name
+            and "x86_64" in name
+            and "linux" in name
+            and "musl" in name
+            and not name.endswith((".asc", ".sha256", ".sig"))
+        ):
+            ksud_asset = a
+        elif (
+            not ksud_asset
+            and "ksud" in name
+            and ("x86_64" in name or "amd64" in name)
+            and "linux" in name
+            and "android" not in name
+            and not name.endswith((".asc", ".sha256", ".sig"))
+        ):
+            ksud_asset = a
+        elif name.startswith("KernelSU_") and name.endswith(".apk"):
+            if apk_asset is None or "debug" not in name.lower():
+                apk_asset = a
+    if ko_asset and ksud_asset and apk_asset:
+        return {
+            "tag": rel["tag_name"],
+            "ko_url": ko_asset["browser_download_url"],
+            "ko_name": ko_asset["name"],
+            "ksud_url": ksud_asset["browser_download_url"],
+            "ksud_name": ksud_asset["name"],
+            "apk_url": apk_asset["browser_download_url"],
+            "apk_name": apk_asset["name"],
+        }
+    return None
+
+
+def fetch_official_ksu_assets(kmi: str, release_tag: str = "latest") -> dict | None:
     headers = {"User-Agent": "PixelOS-Portable-Builder/1.0"}
     gh_token = os.environ.get("GITHUB_TOKEN", "")
     if gh_token:
         headers["Authorization"] = f"Bearer {gh_token}"
+
+    tag_clean = (release_tag or "latest").strip()
+    if tag_clean and tag_clean.lower() != "latest":
+        try:
+            rel = json.loads(fetch_bytes(KSU_RELEASE_TAG_API.format(tag=tag_clean), headers=headers))
+            matched = _match_ksu_release_assets(rel, kmi)
+            if matched:
+                return matched
+            print(f"Pinned KernelSU release '{tag_clean}' missing complete triple for KMI '{kmi}'.")
+            return None
+        except Exception as exc:
+            print(f"Warning: failed to query pinned KernelSU tag '{tag_clean}': {exc}")
+            return None
 
     releases = json.loads(fetch_bytes(KSU_RELEASES_API, headers=headers))
     checked_tags = []
@@ -302,57 +375,33 @@ def fetch_official_ksu_assets(kmi: str) -> dict | None:
         if rel.get("draft") or rel.get("prerelease"):
             continue
         checked_tags.append(rel.get("tag_name", "?"))
-        assets = rel.get("assets", [])
-        ko_asset = None
-        ksud_asset = None
-        apk_asset = None
-        for a in assets:
-            name = a.get("name", "")
-            if (
-                name.endswith("_kernelsu.ko")
-                and "x86_64" not in name
-                and "riscv64" not in name
-                and (
-                    name == f"{kmi}_kernelsu.ko"
-                    or name.startswith(f"lkm-aarch64-{kmi}_")
-                    or name.startswith(f"lkm-aarch64-{kmi}-")
-                    or re.search(rf"(^|[^0-9]){re.escape(kmi)}([^0-9]|$)", name)
-                )
-            ):
-                if ko_asset is None or "aarch64" in name or "arm64" in name:
-                    ko_asset = a
-            elif (
-                "ksud" in name
-                and "x86_64" in name
-                and "linux" in name
-                and "musl" in name
-                and not name.endswith((".asc", ".sha256", ".sig"))
-            ):
-                ksud_asset = a
-            elif (
-                not ksud_asset
-                and "ksud" in name
-                and ("x86_64" in name or "amd64" in name)
-                and "linux" in name
-                and "android" not in name
-                and not name.endswith((".asc", ".sha256", ".sig"))
-            ):
-                ksud_asset = a
-            elif name.startswith("KernelSU_") and name.endswith(".apk"):
-                if apk_asset is None or "debug" not in name.lower():
-                    apk_asset = a
-        if ko_asset and ksud_asset and apk_asset:
-            return {
-                "tag": rel["tag_name"],
-                "ko_url": ko_asset["browser_download_url"],
-                "ko_name": ko_asset["name"],
-                "ksud_url": ksud_asset["browser_download_url"],
-                "ksud_name": ksud_asset["name"],
-                "apk_url": apk_asset["browser_download_url"],
-                "apk_name": apk_asset["name"],
-            }
+        matched = _match_ksu_release_assets(rel, kmi)
+        if matched:
+            return matched
     print(f"Checked tiann/KernelSU releases {checked_tags} for KMI '{kmi}': no complete LKM asset triple found.")
     return None
+
+
+def verify_ko_matches_kmi(ko_path: str, expected_kmi: str) -> None:
+    """Validates kernelsu.ko ELF magic and embedded .modinfo vermagic against expected GKI KMI."""
+    data = Path(ko_path).read_bytes()
+    if not data.startswith(b"\x7fELF"):
+        raise RuntimeError(f"{ko_path} is not a valid ELF kernel module")
+    m = re.search(rb"vermagic=([^\x00]+)", data)
+    if not m:
+        print(f"Warning: vermagic entry not found in {ko_path}; relying on release asset KMI '{expected_kmi}'.")
+        return
+    vermagic = m.group(1).decode("utf-8", errors="replace")
+    print(f"Verified kernelsu.ko vermagic: {vermagic}")
+    # expected_kmi format: e.g. 'android16-6.12' -> check '6.12' and 'android16' (or exact kmi substring)
+    kmi_parts = expected_kmi.split("-", 1)
+    if expected_kmi in vermagic:
+        return
+    if len(kmi_parts) == 2 and kmi_parts[0] in vermagic and kmi_parts[1] in vermagic:
+        return
+    raise RuntimeError(
+        f"kernelsu.ko vermagic mismatch! Expected KMI '{expected_kmi}', got '{vermagic}'"
+    )
 
 
 # ==============================================================================
@@ -1086,8 +1135,43 @@ def compile_and_sync_sepolicy(gsi_system_path: str, vendor_part_path: str, workd
 
 
 
-def write_sdk_skeleton(portable_dir: str, rom_data_out: str, api_level: int) -> None:
-    """Pre-creates Android API-matched SDK metadata and removes VerifiedBootParams.textproto."""
+def ensure_userdata_and_cache(rom_data_out: str) -> None:
+    """Ensures <= 2GB sparse ext4 userdata.img and 64MB cache.img exist in rom_data_out."""
+    rom_path = Path(rom_data_out)
+    rom_path.mkdir(parents=True, exist_ok=True)
+    userdata_img = rom_path / "userdata.img"
+    if not userdata_img.is_file() or userdata_img.stat().st_size == 0 or userdata_img.stat().st_size > 2147483648:
+        if userdata_img.exists():
+            userdata_img.unlink()
+        print("Creating 2GB sparse ext4 userdata.img...")
+        subprocess.run(["truncate", "-s", "2G", str(userdata_img)], check=True)
+        subprocess.run(
+            ["mkfs.ext4", "-F", "-b", "4096", "-O", "encrypt,quota", "-L", "data", str(userdata_img)],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+    cache_img = rom_path / "cache.img"
+    if not cache_img.is_file() or cache_img.stat().st_size == 0:
+        if cache_img.exists():
+            cache_img.unlink()
+        print("Creating 64MB sparse ext4 cache.img...")
+        subprocess.run(["truncate", "-s", "64M", str(cache_img)], check=True)
+        subprocess.run(
+            ["mkfs.ext4", "-F", "-b", "4096", "-L", "cache", str(cache_img)],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+
+
+def write_sdk_skeleton(
+    portable_dir: str,
+    rom_data_out: str,
+    api_level: int,
+    preserve_avb: bool = False,
+    tag_id: str = "default",
+    preserve_existing_build_prop: bool = False,
+) -> None:
+    """Pre-creates Android API-matched SDK metadata and handles VerifiedBootParams.textproto per VM mode."""
     portable_path = Path(portable_dir)
 
     platforms_dir = portable_path / "platforms" / f"android-{api_level}"
@@ -1109,26 +1193,42 @@ def write_sdk_skeleton(portable_dir: str, rom_data_out: str, api_level: int) -> 
 
     rom_path = Path(rom_data_out)
     rom_path.mkdir(parents=True, exist_ok=True)
-    (rom_path / "source.properties").write_text(
-        "Pkg.Revision=1\n"
-        f"AndroidVersion.ApiLevel={api_level}\n"
-        "SystemImage.Abi=arm64-v8a\n"
-        "SystemImage.TagId=default\n",
-        encoding="utf-8",
-    )
-    (rom_path / "build.prop").write_text(
-        f"ro.build.version.sdk={api_level}\n"
-        "ro.product.cpu.abi=arm64-v8a\n",
-        encoding="utf-8",
-    )
+    src_props_file = rom_path / "source.properties"
+    if not preserve_existing_build_prop or not src_props_file.is_file() or src_props_file.stat().st_size == 0:
+        src_props_file.write_text(
+            "Pkg.Revision=1\n"
+            f"AndroidVersion.ApiLevel={api_level}\n"
+            "SystemImage.Abi=arm64-v8a\n"
+            f"SystemImage.TagId={tag_id}\n",
+            encoding="utf-8",
+        )
+
+    build_prop_file = rom_path / "build.prop"
+    existing_bp = ""
+    if preserve_existing_build_prop and build_prop_file.is_file():
+        existing_bp = build_prop_file.read_text(encoding="utf-8", errors="replace")
+    if not existing_bp.strip() or "ro.build.version.sdk=" not in existing_bp:
+        prefix = existing_bp.rstrip("\n") + "\n" if existing_bp.strip() else ""
+        build_prop_file.write_text(
+            prefix
+            + f"ro.build.version.sdk={api_level}\n"
+            + "ro.product.cpu.abi=arm64-v8a\n",
+            encoding="utf-8",
+        )
 
     avb_file = rom_path / "VerifiedBootParams.textproto"
-    if avb_file.exists():
-        avb_file.unlink()
-    print(
-        f"Created API {api_level} SDK skeleton (platforms/android-{api_level}, platform-tools, rom_data) "
-        "and omitted VerifiedBootParams.textproto."
-    )
+    if not preserve_avb:
+        if avb_file.exists():
+            avb_file.unlink()
+        print(
+            f"Created API {api_level} SDK skeleton (platforms/android-{api_level}, platform-tools, rom_data) "
+            "and omitted VerifiedBootParams.textproto."
+        )
+    else:
+        print(
+            f"Created API {api_level} SDK skeleton (platforms/android-{api_level}, platform-tools, rom_data) "
+            f"preserving VerifiedBootParams.textproto (exists={avb_file.is_file()})."
+        )
 
 
 def main() -> None:
@@ -1138,6 +1238,17 @@ def main() -> None:
     parser.add_argument("--gki-preference", default="auto-6.12-to-6.6-to-6.1")
     parser.add_argument("--emulator-track", default="auto-37-to-32")
     parser.add_argument("--ksu-workdir", required=True)
+    parser.add_argument(
+        "--vm-mode",
+        choices=["pixelos-gsi", "google-a17-pure"],
+        default="pixelos-gsi",
+    )
+    parser.add_argument(
+        "--sysimg-source",
+        choices=["aosp-default-first", "aosp-default-only", "google-apis-first", "google-apis-only"],
+        default="aosp-default-first",
+    )
+    parser.add_argument("--ksu-release", default="latest")
     args = parser.parse_args()
 
     os.makedirs(args.workdir, exist_ok=True)
@@ -1150,7 +1261,7 @@ def main() -> None:
     emu_candidates = EMULATOR_TRACK_CANDIDATES.get(
         args.emulator_track, EMULATOR_TRACK_CANDIDATES["auto-37-to-32"]
     )
-    print(f"=== Step 1: Downloading Windows Emulator (track={args.emulator_track}) ===")
+    print(f"=== Step 1: Downloading Windows Emulator (track={args.emulator_track}, vm_mode={args.vm_mode}) ===")
     emu_verified = False
     for emu_ver, emu_url in emu_candidates:
         status = check_http_200(emu_url)
@@ -1181,8 +1292,9 @@ def main() -> None:
             for dll_src in (swift_egl, swift_gles2, emu_path / "lib64" / "gles_swiftshader" / "libGLES_CM.dll"):
                 if dll_src.is_file():
                     shutil.copy2(dll_src, qemu_dir / dll_src.name)
+            angle_dir = emu_path / "lib64" / "gles_angle"
             print(f"Verified Emulator v{emu_ver}: emulator.exe & {qemu_matches[0].relative_to(emu_path)}")
-            print(f"Copied SwiftShader GLES DLLs -> {qemu_dir.relative_to(emu_path)}")
+            print(f"Copied SwiftShader GLES DLLs -> {qemu_dir.relative_to(emu_path)} (gles_angle present={angle_dir.is_dir()})")
             emu_verified = True
             break
 
@@ -1211,7 +1323,10 @@ def main() -> None:
         raise RuntimeError(f"Missing critical Windows ADB binary: {adb_exe}")
     print(f"Verified platform-tools adb.exe (v{pt_ver}).")
 
-    print("=== Step 2: Resolving ARM64 ranchu system-image + matching tiann/KernelSU LKM ===")
+    print(
+        f"=== Step 2: Resolving ARM64 ranchu system-image "
+        f"(source={args.sysimg_source}, gki={args.gki_preference}, ksu={args.ksu_release}) ==="
+    )
     if args.gki_preference == "6.12-only":
         api_order = [37]
     elif args.gki_preference == "6.6-only":
@@ -1225,8 +1340,18 @@ def main() -> None:
     else:
         api_order = [37, 36, 35, 34]
 
+    if args.sysimg_source == "aosp-default-only":
+        source_order = ["aosp-default"]
+    elif args.sysimg_source == "google-apis-only":
+        source_order = ["google-apis"]
+    elif args.sysimg_source == "google-apis-first":
+        source_order = ["google-apis", "aosp-default"]
+    else:
+        source_order = ["aosp-default", "google-apis"]
+
     candidates: list[dict] = []
-    for source_name, base_url, xml_urls in SYSIMG_SOURCES:
+    for src_key in source_order:
+        source_name, base_url, xml_urls = SYSIMG_SOURCE_MAP[src_key]
         try:
             sysimg_root = parse_xml_first_available(xml_urls)
             found = list_arm64_sysimgs(sysimg_root, api_order, base_url, source_name)
@@ -1236,10 +1361,41 @@ def main() -> None:
             print(f"Warning: skipping system-image source '{source_name}': {exc}")
 
     if not candidates:
-        raise RuntimeError(f"No arm64-v8a system images found for APIs {api_order}")
+        raise RuntimeError(f"No arm64-v8a system images found for APIs {api_order} in sources {source_order}")
+
+    api_rank = {api: idx for idx, api in enumerate(api_order)}
+    src_rank = {src: idx for idx, src in enumerate(source_order)}
+    candidates.sort(
+        key=lambda c: (
+            api_rank[c["api"]],
+            src_rank.get(c["source"], 99),
+            tuple(-x for x in c["rev"]),
+        )
+    )
 
     matched = None
     extract_tmp = os.path.join(args.workdir, "sysimg_tmp")
+    full_extract_names = {
+        "kernel-ranchu",
+        "ramdisk.img",
+        "vendor.img",
+        "encryptionkey.img",
+        "advancedFeatures.ini",
+        "system.img",
+        "VerifiedBootParams.textproto",
+        "build.prop",
+        "source.properties",
+    }
+    gsi_extract_names = {
+        "kernel-ranchu",
+        "ramdisk.img",
+        "vendor.img",
+        "encryptionkey.img",
+        "advancedFeatures.ini",
+        "system.img",
+    }
+    target_names = full_extract_names if args.vm_mode == "google-a17-pure" else gsi_extract_names
+
     for cand in candidates:
         print(f"Testing system-image [{cand['source']}] API {cand['api']} ({cand['path']})...")
         img_zip = os.path.join(args.workdir, "sysimg.zip")
@@ -1250,16 +1406,10 @@ def main() -> None:
         download_file(cand["url"], img_zip, cand["checksum"])
         with zipfile.ZipFile(img_zip, "r") as zf:
             for member in zf.namelist():
+                if member.endswith("/"):
+                    continue
                 base = os.path.basename(member)
-                # Intentionally omit VerifiedBootParams.textproto so dm-verity does not block custom GSI
-                if base in (
-                    "kernel-ranchu",
-                    "ramdisk.img",
-                    "vendor.img",
-                    "encryptionkey.img",
-                    "advancedFeatures.ini",
-                    "system.img",
-                ):
+                if base in target_names:
                     with zf.open(member) as src, open(os.path.join(extract_tmp, base), "wb") as dst:
                         shutil.copyfileobj(src, dst)
         os.remove(img_zip)
@@ -1277,99 +1427,150 @@ def main() -> None:
             shutil.rmtree(extract_tmp)
             continue
 
-        ksu_assets = fetch_official_ksu_assets(kmi)
+        ksu_assets = fetch_official_ksu_assets(kmi, release_tag=args.ksu_release)
         if ksu_assets:
-            print(f"Matched KMI '{kmi}' with official tiann/KernelSU {ksu_assets['tag']}!")
-            for fname in ("kernel-ranchu", "ramdisk.img", "encryptionkey.img", "advancedFeatures.ini"):
-                src_f = os.path.join(extract_tmp, fname)
-                if os.path.isfile(src_f):
-                    shutil.move(src_f, os.path.join(rom_data_out, fname))
+            print(f"Matched KMI '{kmi}' with official tiann/KernelSU {ksu_assets['tag']} (source={cand['source']})!")
             matched = {"kmi": kmi, "api": cand["api"], "source": cand["source"], **ksu_assets}
             break
         else:
-            print(f"No prebuilt tiann/KernelSU .ko found for KMI '{kmi}'. Falling back...")
+            print(f"No prebuilt tiann/KernelSU .ko found for KMI '{kmi}' (release={args.ksu_release}). Falling back...")
             shutil.rmtree(extract_tmp)
 
     if not matched:
-        raise RuntimeError("Could not find any AOSP/Google APIs ARM64 kernel matching tiann/KernelSU LKM releases.")
-
-    print("=== Step 3: Patching vendor/ramdisk and assembling GPT+AVB(disabled)+super system.img ===")
-    aosp_system = os.path.join(extract_tmp, "system.img")
-    aosp_vendor = os.path.join(extract_tmp, "vendor.img")
-    super_parts: dict[str, str] = {}
-    if os.path.isfile(aosp_system):
-        super_parts = lpmake_gpt.extract_super_partitions(
-            aosp_system,
-            ["system_dlkm", "vendor_dlkm", "system_ext"],
-            extract_tmp,
+        raise RuntimeError(
+            f"Could not find any ARM64 kernel in {source_order} matching tiann/KernelSU LKM ({args.ksu_release})."
         )
-        os.remove(aosp_system)
 
-    adb_scripts = extract_adb_scripts(super_parts.get("system_ext"))
-    if "system_ext" in super_parts and os.path.isfile(super_parts["system_ext"]):
-        os.remove(super_parts["system_ext"])
+    if args.vm_mode == "google-a17-pure":
+        print("=== Step 3 (Google A17 Pure Mode): Preserving untouched Google Android 17 branch ===")
+        for fname in (
+            "kernel-ranchu",
+            "system.img",
+            "vendor.img",
+            "encryptionkey.img",
+            "advancedFeatures.ini",
+            "VerifiedBootParams.textproto",
+            "build.prop",
+            "source.properties",
+        ):
+            src_f = os.path.join(extract_tmp, fname)
+            if os.path.isfile(src_f):
+                shutil.move(src_f, os.path.join(rom_data_out, fname))
+        rd_src = os.path.join(extract_tmp, "ramdisk.img")
+        if not os.path.isfile(rd_src):
+            raise RuntimeError("Missing ramdisk.img in Google Android 17 system-image archive")
+        shutil.move(rd_src, os.path.join(rom_data_out, "ramdisk_stock.img"))
+        shutil.rmtree(extract_tmp, ignore_errors=True)
 
-    vendor_part_path = os.path.join(extract_tmp, "vendor_part.img")
-    if not os.path.isfile(aosp_vendor):
-        raise RuntimeError("AOSP system-image did not provide vendor.img")
-    if not lpmake_gpt.extract_gpt_partition(aosp_vendor, "vendor", vendor_part_path):
-        shutil.move(aosp_vendor, vendor_part_path)
+        ensure_userdata_and_cache(rom_data_out)
+        for req in ("kernel-ranchu", "ramdisk_stock.img", "system.img", "vendor.img", "encryptionkey.img", "userdata.img"):
+            p = os.path.join(rom_data_out, req)
+            if not os.path.isfile(p) or os.path.getsize(p) == 0:
+                raise RuntimeError(f"Missing or empty required Google A17 file: {p}")
+
+        tag_id = "google_apis" if matched["source"] == "google-apis" else "default"
+        write_sdk_skeleton(
+            args.portable_dir,
+            rom_data_out,
+            int(matched["api"]),
+            preserve_avb=True,
+            tag_id=tag_id,
+            preserve_existing_build_prop=True,
+        )
     else:
-        os.remove(aosp_vendor)
+        print("=== Step 3 (PixelOS GSI Mode): Extracting kernel/ramdisk/vendor ONLY, patching & assembling super ===")
+        for fname in ("kernel-ranchu", "ramdisk.img", "encryptionkey.img", "advancedFeatures.ini"):
+            src_f = os.path.join(extract_tmp, fname)
+            if os.path.isfile(src_f):
+                shutil.move(src_f, os.path.join(rom_data_out, fname))
 
-    system_dlkm_path = super_parts.get("system_dlkm")
-    has_system_dlkm = bool(system_dlkm_path and os.path.isfile(system_dlkm_path))
-    vendor_dlkm_path = super_parts.get("vendor_dlkm")
-    has_vendor_dlkm = bool(vendor_dlkm_path and os.path.isfile(vendor_dlkm_path))
+        aosp_system = os.path.join(extract_tmp, "system.img")
+        aosp_vendor = os.path.join(extract_tmp, "vendor.img")
+        super_parts: dict[str, str] = {}
+        if os.path.isfile(aosp_system):
+            super_parts = lpmake_gpt.extract_super_partitions(
+                aosp_system,
+                ["system_dlkm", "vendor_dlkm", "system_ext"],
+                extract_tmp,
+            )
+            os.remove(aosp_system)
 
-    filtered_fstab = patch_vendor_ext4(
-        vendor_part_path,
-        keep_system_dlkm=has_system_dlkm,
-        adb_scripts=adb_scripts,
-        keep_vendor_dlkm=has_vendor_dlkm,
-    )
+        adb_scripts = extract_adb_scripts(super_parts.get("system_ext"))
+        if "system_ext" in super_parts and os.path.isfile(super_parts["system_ext"]):
+            os.remove(super_parts["system_ext"])
 
-    gsi_system = os.path.join(rom_data_out, "gsi_system.raw")
-    if not os.path.isfile(gsi_system):
-        raise RuntimeError(f"Missing raw GSI partition at {gsi_system} (run inspect_gsi.sh first)")
+        vendor_part_path = os.path.join(extract_tmp, "vendor_part.img")
+        if not os.path.isfile(aosp_vendor):
+            raise RuntimeError("AOSP system-image did not provide vendor.img")
+        if not lpmake_gpt.extract_gpt_partition(aosp_vendor, "vendor", vendor_part_path):
+            shutil.move(aosp_vendor, vendor_part_path)
+        else:
+            os.remove(aosp_vendor)
 
-    compile_and_sync_sepolicy(gsi_system, vendor_part_path, extract_tmp)
-    lpmake_gpt.wrap_single_gpt("vendor", vendor_part_path, os.path.join(rom_data_out, "vendor.img"))
+        system_dlkm_path = super_parts.get("system_dlkm")
+        has_system_dlkm = bool(system_dlkm_path and os.path.isfile(system_dlkm_path))
+        vendor_dlkm_path = super_parts.get("vendor_dlkm")
+        has_vendor_dlkm = bool(vendor_dlkm_path and os.path.isfile(vendor_dlkm_path))
 
-    ramdisk_img = os.path.join(rom_data_out, "ramdisk.img")
-    if not os.path.isfile(ramdisk_img):
-        raise RuntimeError(f"Missing ramdisk.img at {ramdisk_img}")
-    patch_ramdisk_fstab(ramdisk_img, filtered_fstab)
-    shutil.copy2(ramdisk_img, os.path.join(rom_data_out, "ramdisk_stock.img"))
+        filtered_fstab = patch_vendor_ext4(
+            vendor_part_path,
+            keep_system_dlkm=has_system_dlkm,
+            adb_scripts=adb_scripts,
+            keep_vendor_dlkm=has_vendor_dlkm,
+        )
 
-    dyn_parts: list[tuple[str, str]] = [
-        ("system", gsi_system),
-        ("vendor", vendor_part_path),
-    ]
-    if has_system_dlkm and system_dlkm_path:
-        dyn_parts.append(("system_dlkm", system_dlkm_path))
-    if has_vendor_dlkm and vendor_dlkm_path:
-        dyn_parts.append(("vendor_dlkm", vendor_dlkm_path))
+        gsi_system = os.path.join(rom_data_out, "gsi_system.raw")
+        if not os.path.isfile(gsi_system):
+            raise RuntimeError(f"Missing raw GSI partition at {gsi_system} (run inspect_gsi.sh first)")
 
-    lpmake_gpt.build_super_and_gpt(dyn_parts, os.path.join(rom_data_out, "system.img"))
+        compile_and_sync_sepolicy(gsi_system, vendor_part_path, extract_tmp)
+        lpmake_gpt.wrap_single_gpt("vendor", vendor_part_path, os.path.join(rom_data_out, "vendor.img"))
 
-    for transient in (gsi_system, vendor_part_path, system_dlkm_path, vendor_dlkm_path):
-        if transient and os.path.isfile(transient):
-            os.remove(transient)
-    if os.path.exists(extract_tmp):
-        shutil.rmtree(extract_tmp)
+        ramdisk_img = os.path.join(rom_data_out, "ramdisk.img")
+        if not os.path.isfile(ramdisk_img):
+            raise RuntimeError(f"Missing ramdisk.img at {ramdisk_img}")
+        patch_ramdisk_fstab(ramdisk_img, filtered_fstab)
+        shutil.copy2(ramdisk_img, os.path.join(rom_data_out, "ramdisk_stock.img"))
 
-    for req in ("kernel-ranchu", "ramdisk_stock.img", "system.img", "vendor.img", "encryptionkey.img"):
-        p = os.path.join(rom_data_out, req)
-        if not os.path.isfile(p) or os.path.getsize(p) == 0:
-            raise RuntimeError(f"Missing or empty required kernel/partition file: {p}")
+        dyn_parts: list[tuple[str, str]] = [
+            ("system", gsi_system),
+            ("vendor", vendor_part_path),
+        ]
+        if has_system_dlkm and system_dlkm_path:
+            dyn_parts.append(("system_dlkm", system_dlkm_path))
+        if has_vendor_dlkm and vendor_dlkm_path:
+            dyn_parts.append(("vendor_dlkm", vendor_dlkm_path))
 
-    write_sdk_skeleton(args.portable_dir, rom_data_out, int(matched["api"]))
+        lpmake_gpt.build_super_and_gpt(dyn_parts, os.path.join(rom_data_out, "system.img"))
 
-    download_file(matched["ko_url"], os.path.join(args.ksu_workdir, "kernelsu.ko"))
-    download_file(matched["ksud_url"], os.path.join(args.ksu_workdir, "ksud"))
-    os.chmod(os.path.join(args.ksu_workdir, "ksud"), 0o755)
-    download_file(matched["apk_url"], os.path.join(args.ksu_workdir, matched["apk_name"]))
+        for transient in (gsi_system, vendor_part_path, system_dlkm_path, vendor_dlkm_path):
+            if transient and os.path.isfile(transient):
+                os.remove(transient)
+        if os.path.exists(extract_tmp):
+            shutil.rmtree(extract_tmp)
+
+        for req in ("kernel-ranchu", "ramdisk_stock.img", "system.img", "vendor.img", "encryptionkey.img"):
+            p = os.path.join(rom_data_out, req)
+            if not os.path.isfile(p) or os.path.getsize(p) == 0:
+                raise RuntimeError(f"Missing or empty required kernel/partition file: {p}")
+
+        write_sdk_skeleton(
+            args.portable_dir,
+            rom_data_out,
+            int(matched["api"]),
+            preserve_avb=False,
+            tag_id="default",
+            preserve_existing_build_prop=False,
+        )
+
+    ko_dest = os.path.join(args.ksu_workdir, "kernelsu.ko")
+    ksud_dest = os.path.join(args.ksu_workdir, "ksud")
+    apk_dest = os.path.join(args.ksu_workdir, matched["apk_name"])
+    download_file(matched["ko_url"], ko_dest)
+    verify_ko_matches_kmi(ko_dest, matched["kmi"])
+    download_file(matched["ksud_url"], ksud_dest)
+    os.chmod(ksud_dest, 0o755)
+    download_file(matched["apk_url"], apk_dest)
 
     with open(os.path.join(args.ksu_workdir, "kmi.txt"), "w") as f:
         f.write(matched["kmi"])

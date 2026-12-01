@@ -123,8 +123,16 @@ jobs:
             "ui_boost": true,
             "watchdog_enabled": true,
             "auto_scrcpy": true,
-            "scrcpy_no_audio": false,
+            "scrcpy_no_audio": true,
+            "show_boot_anim": false,
             "show_qemu_window": false,
+            "cpu_max": false,
+            "tcg_mode": "single",
+            "auto_fallback": true,
+            "gpu_backend": "swiftshader_indirect",
+            "qemu_profile": "ranchu_safe",
+            "verbose_kmsg": true,
+            "selinux_permissive": true,
             "scrcpy_bitrate": "8M",
             "scrcpy_max_fps": 60
           }
@@ -144,9 +152,9 @@ jobs:
           generate_release_notes: true
           body: |
             ### PixelOS 17 Desktop Control Center (`PixelOS_Launcher.exe`)
-            - **Zero-Install Portable**: Extract `PixelOS_Launcher_Portable.zip` directly into your `PixelOS17_Portable/` folder alongside `emulator/` and `rom_data/`.
-            - **Bundled Scrcpy**: Includes latest `Genymobile/scrcpy` (win64) in `tools/scrcpy/` pre-configured with H.264 + Direct3D rendering for Intel HD 2500.
-            - **Features**: Live CPU/RAM/DPI tuning, Root/Stock ramdisk switcher, UI Boost, Watchdog, Drag & Drop `.apk`/`.apks`/`.xapk` installer, GSF ID extractor, and non-destructive `+10GB` sparse userdata expansion.
+            - **Zero-Install Portable**: Extract `PixelOS_Launcher_Portable.zip` directly into `PixelOS17_Portable/` or `Google_Android17_Portable/` alongside `emulator/` and `rom_data/`.
+            - **Bundled Scrcpy**: Includes latest `Genymobile/scrcpy` (win64) in `tools/scrcpy/` pre-configured with H.264 + Direct3D rendering for Intel HD 4000 (`0x0162`).
+            - **Features**: Safe Ranchu + Single-Thread TCG defaults, 30s post-`audit: 1403` Watchdog Auto-Fallback, SwiftShader / ANGLE DX11 DLL switcher, Stock/KernelSU switcher, Drag & Drop `.apk`/`.apks`/`.xapk` installer, GSF ID extractor, and `+10GB` sparse userdata expansion.
           files: |
             dist/PixelOS_Launcher.exe
             dist/PixelOS_Launcher_Portable.zip

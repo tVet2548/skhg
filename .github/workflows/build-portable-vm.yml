@@ -1,4 +1,4 @@
-name: Build PixelOS 17 Portable Android VM
+name: Build PixelOS 17 & Google Android 17 Portable VM
 
 on:
   push:
@@ -7,10 +7,29 @@ on:
       - master
   workflow_dispatch:
     inputs:
+      build_target:
+        description: "Portable VM target (PixelOS 17 GSI, Full Google Android 17, or Both)"
+        required: true
+        type: choice
+        default: "pixelos-gsi"
+        options:
+          - "pixelos-gsi"
+          - "google-a17-pure"
+          - "both"
       gsi_url:
-        description: "Direct download URL for GSI image (.img.gz / .img.xz / .zip / .img)"
+        description: "Direct download URL for PixelOS 17 GSI (.img.gz / .img.xz / .zip / .img)"
         required: true
         default: "https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download"
+      sysimg_source:
+        description: "Google Ranchu sysimg source priority (aosp-default-first = lightest Pure AOSP)"
+        required: true
+        type: choice
+        default: "aosp-default-first"
+        options:
+          - "aosp-default-first"
+          - "aosp-default-only"
+          - "google-apis-first"
+          - "google-apis-only"
       gki_preference:
         description: "GKI kernel selection policy for KernelSU LKM matching"
         required: true
@@ -23,8 +42,12 @@ on:
           - "auto-6.1-to-6.6"
           - "6.6-only"
           - "6.1-only"
+      ksu_release_tag:
+        description: "Official tiann/KernelSU release tag ('latest' or exact tag e.g. v3.3.1)"
+        required: true
+        default: "latest"
       emulator_track:
-        description: "Android Emulator binary track (v37.3.10 recommended for Android 16/17 GKI 6.12)"
+        description: "Android Emulator binary track (v37.3.10 recommended for Android 17 GKI 6.12)"
         required: true
         type: choice
         default: "auto-37-to-32"
@@ -32,6 +55,14 @@ on:
           - "auto-37-to-32"
           - "v37.3.10"
           - "v32.1.15"
+      tcg_mode:
+        description: "QEMU TCG threading mode ('single' prevents KernelSU second_stage deadlock)"
+        required: true
+        type: choice
+        default: "single"
+        options:
+          - "single"
+          - "multi"
       vm_cores:
         description: "CPU cores allocated to QEMU/Emulator (i5-3475S = 4 physical cores)"
         required: true
@@ -41,9 +72,13 @@ on:
         required: true
         default: "3072"
       gpu_backend:
-        description: "Emulator GPU backend (swiftshader_indirect avoids Intel HD 2500 D3D11 crashes)"
+        description: "Emulator GPU backend (swiftshader_indirect stable CPU; angle_indirect DX11 HD 4000)"
         required: true
+        type: choice
         default: "swiftshader_indirect"
+        options:
+          - "swiftshader_indirect"
+          - "angle_indirect"
       split_volume_mb:
         description: "7z multi-volume split size in MB (must stay under 2000MB for GitHub Releases)"
         required: true
@@ -53,29 +88,72 @@ permissions:
   contents: write
 
 env:
-  PORTABLE_DIR_NAME: PixelOS17_Portable
   WORKDIR: /tmp/vm_build
   GSI_URL: ${{ inputs.gsi_url || 'https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download' }}
+  SYSIMG_SOURCE: ${{ inputs.sysimg_source || 'aosp-default-first' }}
   GKI_PREFERENCE: ${{ inputs.gki_preference || 'auto-6.12-to-6.6-to-6.1' }}
+  KSU_RELEASE_TAG: ${{ inputs.ksu_release_tag || 'latest' }}
   EMULATOR_TRACK: ${{ inputs.emulator_track || 'auto-37-to-32' }}
+  TCG_MODE: ${{ inputs.tcg_mode || 'single' }}
   VM_CORES: ${{ inputs.vm_cores || '4' }}
   VM_MEMORY_MB: ${{ inputs.vm_memory_mb || '3072' }}
   GPU_BACKEND: ${{ inputs.gpu_backend || 'swiftshader_indirect' }}
   SPLIT_VOLUME_MB: ${{ inputs.split_volume_mb || '1900' }}
 
 jobs:
+  plan-targets:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.set-matrix.outputs.targets }}
+    steps:
+      - id: set-matrix
+        run: |
+          TARGET="${{ inputs.build_target || 'pixelos-gsi' }}"
+          if [ "$TARGET" = "both" ]; then
+            echo 'targets=["pixelos-gsi","google-a17-pure"]' >> "$GITHUB_OUTPUT"
+          elif [ "$TARGET" = "google-a17-pure" ]; then
+            echo 'targets=["google-a17-pure"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'targets=["pixelos-gsi"]' >> "$GITHUB_OUTPUT"
+          fi
+
   build-portable-vm:
+    needs: plan-targets
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        vm_mode: ${{ fromJson(needs.plan-targets.outputs.targets) }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free GitHub Runner disk space and verify capacity
+      - name: Configure target metadata, reclaim runner disk, and verify capacity
         run: |
           set -euo pipefail
-          echo "=== Disk usage before cleanup ==="
+          VM_MODE="${{ matrix.vm_mode }}"
+          if [ "$VM_MODE" = "google-a17-pure" ]; then
+            PORTABLE_DIR_NAME="Google_Android17_Portable"
+            VM_DISPLAY_NAME="Google Android 17 Pure"
+            RELEASE_TAG="google-a17-vm-${{ github.run_number }}"
+            RELEASE_TITLE="Google Android 17 Pure Portable VM (Build #${{ github.run_number }})"
+          else
+            PORTABLE_DIR_NAME="PixelOS17_Portable"
+            VM_DISPLAY_NAME="PixelOS 17 GSI"
+            RELEASE_TAG="pixelos17-vm-${{ github.run_number }}"
+            RELEASE_TITLE="PixelOS 17 Portable VM (Build #${{ github.run_number }})"
+          fi
+          {
+            echo "VM_MODE=$VM_MODE"
+            echo "PORTABLE_DIR_NAME=$PORTABLE_DIR_NAME"
+            echo "VM_DISPLAY_NAME=$VM_DISPLAY_NAME"
+            echo "RELEASE_TAG=$RELEASE_TAG"
+            echo "RELEASE_TITLE=$RELEASE_TITLE"
+          } >> "$GITHUB_ENV"
+
+          echo "=== Disk usage before cleanup (target=$VM_MODE -> $PORTABLE_DIR_NAME) ==="
           df -h /
           sudo rm -rf \
             /usr/local/lib/android \
@@ -149,6 +227,7 @@ jobs:
             xxd
 
       - name: Build upstream SELinux 3.10 (libsepol + secilc) for Android 17 policycaps
+        if: matrix.vm_mode == 'pixelos-gsi'
         run: |
           set -euo pipefail
           SELINUX_SRC="/tmp/selinux-3.10"
@@ -169,19 +248,21 @@ jobs:
             echo "WARNING: Failed to download SELinux 3.10 tarball; falling back to distro secilc."
           fi
 
-      - name: Stage 1A — Download and verify GSI image
+      - name: Stage 1A — Download and verify PixelOS 17 GSI image
+        if: matrix.vm_mode == 'pixelos-gsi'
         run: |
           set -euo pipefail
           bash scripts/fetch_gsi.sh "$GSI_URL" "$WORKDIR/gsi"
           df -h /
 
       - name: Stage 2 — Dissect GSI, unpack sparse/super, and build 2GB sparse userdata
+        if: matrix.vm_mode == 'pixelos-gsi'
         run: |
           set -euo pipefail
           bash scripts/inspect_gsi.sh "$WORKDIR/gsi" "$WORKDIR/$PORTABLE_DIR_NAME/rom_data"
           df -h /
 
-      - name: Stage 1B & 3 — Resolve Emulator ($EMULATOR_TRACK), ARM64 GKI, SDK skeleton, and patch KernelSU LKM
+      - name: Stage 1B & 3 — Resolve Emulator ($EMULATOR_TRACK), ARM64 Ranchu, SDK, and patch KernelSU LKM
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -191,11 +272,15 @@ jobs:
             --portable-dir "$WORKDIR/$PORTABLE_DIR_NAME" \
             --gki-preference "$GKI_PREFERENCE" \
             --emulator-track "$EMULATOR_TRACK" \
+            --vm-mode "$VM_MODE" \
+            --sysimg-source "$SYSIMG_SOURCE" \
+            --ksu-release "$KSU_RELEASE_TAG" \
             --ksu-workdir "$WORKDIR/ksu"
           bash scripts/patch_kernelsu_ramdisk.sh \
             "$WORKDIR/$PORTABLE_DIR_NAME/rom_data" \
             "$WORKDIR/ksu" \
-            "$WORKDIR/$PORTABLE_DIR_NAME/tools/apk"
+            "$WORKDIR/$PORTABLE_DIR_NAME/tools/apk" \
+            "$VM_MODE"
           rm -rf "$WORKDIR/sdk" "$WORKDIR/ksu"
           df -h /
 
@@ -210,7 +295,9 @@ jobs:
             -e "s|__VM_MEMORY_MB__|$VM_MEMORY_MB|g" \
             -e "s|__GPU_BACKEND__|$GPU_BACKEND|g" \
             -e "s|__NO_ANIM_FLAGS__|-no-boot-anim|g" \
-            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=virt -cpu max -accel tcg,thread=multi -no-reboot|g" \
+            -e "s|__QEMU_FEATURE_FLAGS__|-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput|g" \
+            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=ranchu -accel tcg,thread=$TCG_MODE -no-reboot|g" \
+            -e "s|__VM_DISPLAY_NAME__|$VM_DISPLAY_NAME|g" \
             -e "s|__ANIM_SCALE__|0.25|g" \
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
           unix2dos "$PORTABLE_DIR/Start_PixelOS17.bat" 2>/dev/null || sed -i 's/$/\r/' "$PORTABLE_DIR/Start_PixelOS17.bat"
@@ -229,7 +316,7 @@ jobs:
           cat > "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini" << EOF
           AvdId=PixelOS17
           abi.type=arm64-v8a
-          avd.ini.displayname=PixelOS 17 Portable
+          avd.ini.displayname=$VM_DISPLAY_NAME Portable
           avd.ini.encoding=UTF-8
           image.sysdir.1=rom_data/
           disk.cachePartition=yes
@@ -244,7 +331,7 @@ jobs:
           hw.cpu.arch=arm64
           hw.cpu.ncore=$VM_CORES
           hw.dPad=no
-          hw.device.name=pixel_7
+          hw.device.name=generic_arm64
           hw.gps=yes
           hw.gpu.enabled=yes
           hw.gpu.mode=$GPU_BACKEND
@@ -262,11 +349,11 @@ jobs:
           runtime.network.speed=full
           showDeviceFrame=no
           skin.dynamic=yes
-          vm.heapSize=512
+          vm.heapSize=576
           EOF
           sed -i 's/^[[:space:]]*//' "$PORTABLE_DIR/avd/PixelOS17.avd/config.ini"
 
-          bash scripts/verify_portable_bundle.sh "$PORTABLE_DIR"
+          bash scripts/verify_portable_bundle.sh "$PORTABLE_DIR" "$VM_MODE"
 
       - name: Stage 4B — Fast-compress split 7z archives (-mx=1 < 1.9GB) and generate SHA256SUMS
         run: |
@@ -289,20 +376,20 @@ jobs:
           sha256sum ${PORTABLE_DIR_NAME}.7z* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Stage 4C — Publish dated GitHub Release
+      - name: Stage 4C — Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: pixelos17-vm-${{ github.run_number }}
-          name: "PixelOS 17 Portable VM (Build #${{ github.run_number }})"
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TITLE }}
           generate_release_notes: true
           body: |
-            ### PixelOS 17 Android Portable VM (Windows x64 — Zero Install)
-            - **Emulator Engine**: Android Emulator track `${{ env.EMULATOR_TRACK }}` (ARM64 TCG `-cpu max` multi-thread + SwiftShader DLLs forced in QEMU dir)
-            - **GSI Source**: `${{ env.GSI_URL }}`
-            - **GKI Policy**: `${{ env.GKI_PREFERENCE }}` (matches official `tiann/KernelSU` LKM + `KernelSU.apk`)
-            - **Hardware Target**: Intel Core i5-3475S (`${{ env.VM_CORES }}` cores, `${{ env.VM_MEMORY_MB }}MB` RAM) + Intel HD 2500 (`-gpu ${{ env.GPU_BACKEND }} -accel off`)
-            - **Storage**: 2GB sparse `userdata.img` + automatic first-boot NTFS `compact /c` (~7.5GB extracted)
-            - **Extraction**: Download all `.7z.*` parts into one folder, extract `.7z.001` with 7-Zip, then run `Start_PixelOS17.bat`.
+            ### ${{ env.VM_DISPLAY_NAME }} Portable VM (Windows x64 — Zero Install)
+            - **Build Mode**: `${{ env.VM_MODE }}` (`sysimg_source`: `${{ env.SYSIMG_SOURCE }}`)
+            - **Emulator Engine**: Android Emulator track `${{ env.EMULATOR_TRACK }}` (ARM64 Ranchu + `-accel tcg,thread=${{ env.TCG_MODE }}`)
+            - **GKI & KernelSU**: `${{ env.GKI_PREFERENCE }}` · `tiann/KernelSU` `${{ env.KSU_RELEASE_TAG }}` (vermagic-verified LKM + `KernelSU.apk`, plus Stock `ramdisk_stock.img`)
+            - **Hardware Target**: Intel Core i5-3475S (`${{ env.VM_CORES }}` cores, `${{ env.VM_MEMORY_MB }}MB` RAM) + Intel HD 4000 (`0x0162`, `-gpu ${{ env.GPU_BACKEND }}`)
+            - **Storage**: 2GB sparse `userdata.img` + automatic first-boot NTFS `compact /c`
+            - **Startup**: Extract `.7z.001` with 7-Zip, then run `Start_PixelOS17.bat` (`--stock`, `--safe`, `--angle`, `--turbo`) or `PixelOS_Launcher.exe`.
           files: |
-            /tmp/vm_build/release/PixelOS17_Portable.7z*
+            /tmp/vm_build/release/*.7z*
             /tmp/vm_build/release/SHA256SUMS.txt

@@ -18,6 +18,34 @@ set "ROM_DIR=%VM_ROOT%\rom_data"
 
 if "%~1"=="--post-boot" goto :post_boot
 
+:: Parse optional runtime switches: --stock, --safe, --turbo, --angle, --swiftshader
+set "USE_STOCK=0"
+set "GPU_MODE=__GPU_BACKEND__"
+set "QEMU_EXTRA=__QEMU_TCG_FLAGS__"
+for %%A in (%*) do (
+    if /i "%%~A"=="--stock" set "USE_STOCK=1"
+    if /i "%%~A"=="--safe" set "QEMU_EXTRA=-qemu -machine type=ranchu -accel tcg,thread=single -no-reboot"
+    if /i "%%~A"=="--turbo" set "QEMU_EXTRA=-qemu -machine type=ranchu -cpu max -accel tcg,thread=multi -no-reboot"
+    if /i "%%~A"=="--angle" set "GPU_MODE=angle_indirect"
+    if /i "%%~A"=="--swiftshader" set "GPU_MODE=swiftshader_indirect"
+)
+
+set "RAMDISK_IMG=%ROM_DIR%\ramdisk_ksu.img"
+set "BOOT_TAG=KernelSU"
+if "%USE_STOCK%"=="1" (
+    set "RAMDISK_IMG=%ROM_DIR%\ramdisk_stock.img"
+    set "BOOT_TAG=Stock"
+)
+if not exist "%RAMDISK_IMG%" (
+    if exist "%ROM_DIR%\ramdisk_stock.img" (
+        set "RAMDISK_IMG=%ROM_DIR%\ramdisk_stock.img"
+        set "BOOT_TAG=Stock"
+    ) else if exist "%ROM_DIR%\ramdisk.img" (
+        set "RAMDISK_IMG=%ROM_DIR%\ramdisk.img"
+        set "BOOT_TAG=Fallback"
+    )
+)
+
 if not exist "%ANDROID_SDK_HOME%\.android" mkdir "%ANDROID_SDK_HOME%\.android"
 if not exist "%ANDROID_AVD_HOME%\PixelOS17.avd" mkdir "%ANDROID_AVD_HOME%\PixelOS17.avd"
 
@@ -42,18 +70,19 @@ if not exist "%QEMU_EXE%" (
 )
 
 echo ============================================================================
-echo   PixelOS 17 Portable Android VM (QEMU ARM64 + SwiftShader + KernelSU)
-echo   Hardware Profile: __VM_CORES__ Cores / __VM_MEMORY_MB__ MB RAM / GPU: __GPU_BACKEND__ / API %API_LEVEL%
+echo   Portable Android VM __VM_DISPLAY_NAME__ (QEMU ARM64 + %BOOT_TAG%)
+echo   Host Target: i5-3475S + Intel HD 4000 (0x0162) ^| __VM_CORES__ Cores / __VM_MEMORY_MB__ MB ^| GPU: %GPU_MODE% ^| API %API_LEVEL%
+echo   Options: --stock ^| --safe ^| --turbo ^| --angle ^| --swiftshader
 echo ============================================================================
 echo.
 
-:: Replicate emulator.exe library/Qt env setup and launch qemu-system-aarch64 directly
-:: (bypasses emulator.exe wrapper's hardcoded ARM64 apiLevel>=28 check)
+:: Configure GPU backend DLLs cleanly without cross-shadowing in qemu\windows-x86_64
 set "QEMU_DIR=%EMU_DIR%\qemu\windows-x86_64"
 set "LIB64_DIR=%EMU_DIR%\lib64"
 set "QT_LIB_DIR=%LIB64_DIR%\qt\lib"
 set "QT_PLUGINS_DIR=%LIB64_DIR%\qt\plugins"
 set "SWIFT_DIR=%LIB64_DIR%\gles_swiftshader"
+set "ANGLE_DIR=%LIB64_DIR%\gles_angle"
 
 set "ANDROID_EMULATOR_LAUNCHER_DIR=%EMU_DIR%"
 set "ANDROID_EMU_ENABLE_CRASH_REPORTING=0"
@@ -62,12 +91,23 @@ set "QT_PLUGIN_PATH=%QT_PLUGINS_DIR%"
 set "QT_LOGGING_RULES=default.warning=false"
 set "QT_OPENGL=software"
 set "QMLSCENE_DEVICE=softwarecontext"
-set "PATH=%SWIFT_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%EMU_DIR%;%PATH%"
 
-if exist "%QEMU_DIR%" (
-    if exist "%SWIFT_DIR%\libEGL.dll" copy /Y "%SWIFT_DIR%\libEGL.dll" "%QEMU_DIR%\libEGL.dll" >nul 2>&1
-    if exist "%SWIFT_DIR%\libGLESv2.dll" copy /Y "%SWIFT_DIR%\libGLESv2.dll" "%QEMU_DIR%\libGLESv2.dll" >nul 2>&1
-    if exist "%SWIFT_DIR%\libGLES_CM.dll" copy /Y "%SWIFT_DIR%\libGLES_CM.dll" "%QEMU_DIR%\libGLES_CM.dll" >nul 2>&1
+if /i "%GPU_MODE%"=="angle_indirect" (
+    if exist "%QEMU_DIR%" (
+        del /f /q "%QEMU_DIR%\libEGL.dll" "%QEMU_DIR%\libGLESv2.dll" "%QEMU_DIR%\libGLES_CM.dll" >nul 2>&1
+        if exist "%ANGLE_DIR%\libEGL.dll" copy /Y "%ANGLE_DIR%\libEGL.dll" "%QEMU_DIR%\libEGL.dll" >nul 2>&1
+        if exist "%ANGLE_DIR%\libGLESv2.dll" copy /Y "%ANGLE_DIR%\libGLESv2.dll" "%QEMU_DIR%\libGLESv2.dll" >nul 2>&1
+        if exist "%ANGLE_DIR%\d3dcompiler_47.dll" copy /Y "%ANGLE_DIR%\d3dcompiler_47.dll" "%QEMU_DIR%\d3dcompiler_47.dll" >nul 2>&1
+    )
+    set "PATH=%ANGLE_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%EMU_DIR%;%PATH%"
+) else (
+    if exist "%QEMU_DIR%" (
+        del /f /q "%QEMU_DIR%\d3dcompiler_47.dll" >nul 2>&1
+        if exist "%SWIFT_DIR%\libEGL.dll" copy /Y "%SWIFT_DIR%\libEGL.dll" "%QEMU_DIR%\libEGL.dll" >nul 2>&1
+        if exist "%SWIFT_DIR%\libGLESv2.dll" copy /Y "%SWIFT_DIR%\libGLESv2.dll" "%QEMU_DIR%\libGLESv2.dll" >nul 2>&1
+        if exist "%SWIFT_DIR%\libGLES_CM.dll" copy /Y "%SWIFT_DIR%\libGLES_CM.dll" "%QEMU_DIR%\libGLES_CM.dll" >nul 2>&1
+    )
+    set "PATH=%SWIFT_DIR%;%QT_LIB_DIR%;%LIB64_DIR%;%QEMU_DIR%;%EMU_DIR%;%PATH%"
 )
 
 :: One-time NTFS transparent compression to save ~4GB disk space on Windows
@@ -88,7 +128,7 @@ if exist "%LOCALAPPDATA%\Temp\avd\running" (
 if exist "%ADB_EXE%" (
     echo [ADB] Starting ADB server on port 5037...
     "%ADB_EXE%" start-server >nul 2>&1
-    start "" /b cmd /c ""%~f0" --post-boot"
+    start "" /b cmd /c ""%~f0" --post-boot %BOOT_TAG%"
 )
 
 :: Sync encryptionkey.img and cache.img into AVD folder so avdInfo_getDevicePath computes androidboot.boot_devices=a003600.virtio_mmio
@@ -109,7 +149,7 @@ if exist "%ANDROID_AVD_HOME%\PixelOS17.avd\cache.img" set "CACHE_ARG=-cache "%AN
   -avd PixelOS17 ^
   -sysdir "%ROM_DIR%" ^
   -kernel "%ROM_DIR%\kernel-ranchu" ^
-  -ramdisk "%ROM_DIR%\ramdisk_ksu.img" ^
+  -ramdisk "%RAMDISK_IMG%" ^
   -system "%ROM_DIR%\system.img" ^
   -vendor "%ROM_DIR%\vendor.img" ^
   %ENC_ARG% ^
@@ -117,18 +157,19 @@ if exist "%ANDROID_AVD_HOME%\PixelOS17.avd\cache.img" set "CACHE_ARG=-cache "%AN
   %CACHE_ARG% ^
   -cores __VM_CORES__ ^
   -memory __VM_MEMORY_MB__ ^
-  -gpu __GPU_BACKEND__ ^
+  -gpu %GPU_MODE% ^
   -accel off ^
-  -feature -WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput ^
+  -feature __QEMU_FEATURE_FLAGS__ ^
   -dns-server 8.8.8.8,1.1.1.1 ^
   -no-snapshot -no-snapshot-save -no-snapshot-load ^
   -show-kernel -verbose -selinux permissive -no-window ^
   __NO_ANIM_FLAGS__ ^
-  __QEMU_TCG_FLAGS__
+  %QEMU_EXTRA%
 
 goto :eof
 
 :post_boot
+set "POST_BOOT_TAG=%~2"
 "%ADB_EXE%" wait-for-device >nul 2>&1
 set /a RETRIES=0
 :wait_boot_loop
@@ -141,11 +182,17 @@ timeout /t 2 /nobreak >nul
 goto :wait_boot_loop
 
 :boot_ready
-if exist "%KSU_APK%" (
-    "%ADB_EXE%" install -r -d "%KSU_APK%" >nul 2>&1
+if /i "%POST_BOOT_TAG%"=="KernelSU" (
+    if exist "%KSU_APK%" "%ADB_EXE%" install -r -d "%KSU_APK%" >nul 2>&1
+    "%ADB_EXE%" shell su -c id 2>nul | findstr /i "uid=0" >nul
+    if errorlevel 1 (
+        echo [POST-BOOT] KernelSU APK synced ^(grant ADB shell in KernelSU Manager if needed^).
+    ) else (
+        echo [POST-BOOT] KernelSU root verified ^(uid=0^) and Manager installed.
+    )
 )
 "%ADB_EXE%" shell settings put global window_animation_scale __ANIM_SCALE__ >nul 2>&1
 "%ADB_EXE%" shell settings put global transition_animation_scale __ANIM_SCALE__ >nul 2>&1
 "%ADB_EXE%" shell settings put global animator_duration_scale __ANIM_SCALE__ >nul 2>&1
-echo [POST-BOOT] KernelSU.apk installed and animation scale set to __ANIM_SCALE__x.
+echo [POST-BOOT] Animation scale set to __ANIM_SCALE__x.
 exit /b 0

@@ -4,6 +4,7 @@ set -euo pipefail
 ROM_DATA_DIR="${1:?Missing ROM_DATA_DIR}"
 KSU_WORKDIR="${2:?Missing KSU_WORKDIR}"
 APK_OUT_DIR="${3:?Missing APK_OUT_DIR}"
+VM_MODE="${4:-pixelos-gsi}"
 
 mkdir -p "$APK_OUT_DIR"
 RAMDISK_STOCK="$ROM_DATA_DIR/ramdisk_stock.img"
@@ -23,7 +24,7 @@ if [ ! -f "$RAMDISK_STOCK" ] || [ ! -x "$KSUD" ] || [ ! -f "$KSU_KO" ]; then
 fi
 
 RAMDISK_MAGIC=$(xxd -p -l 4 "$RAMDISK_STOCK" | tr '[:upper:]' '[:lower:]')
-echo "Original ramdisk_stock.img magic: 0x$RAMDISK_MAGIC ($(file -b "$RAMDISK_STOCK"))"
+echo "Original ramdisk_stock.img magic: 0x$RAMDISK_MAGIC ($(file -b "$RAMDISK_STOCK")) [mode=$VM_MODE]"
 
 PATCH_OUT="$KSU_WORKDIR/patched_out"
 mkdir -p "$PATCH_OUT"
@@ -82,9 +83,20 @@ if ! echo "$VERIFY_LIST" | grep -qE '(^|/)virtio_blk\.ko$'; then
   exit 1
 fi
 
-if cpio -i --to-stdout "first_stage_ramdisk/fstab.ranchu" < "$TEST_CPIO" 2>/dev/null | grep -qE '^[[:space:]]*(product|system_ext)[[:space:]]'; then
-  echo "ERROR: Patched ramdisk_ksu.img first_stage_ramdisk/fstab.ranchu still references product/system_ext!"
+# Verify embedded kernelsu.ko inside CPIO matches original kernelsu.ko size
+EMBEDDED_KO="$KSU_WORKDIR/extracted_kernelsu.ko"
+cpio -i --to-stdout "kernelsu.ko" < "$TEST_CPIO" > "$EMBEDDED_KO" 2>/dev/null
+if [ "$(stat -c%s "$EMBEDDED_KO")" -ne "$(stat -c%s "$KSU_KO")" ]; then
+  echo "ERROR: Embedded kernelsu.ko size mismatch inside ramdisk_ksu.img!"
   exit 1
+fi
+rm -f "$EMBEDDED_KO"
+
+if [ "$VM_MODE" = "pixelos-gsi" ]; then
+  if cpio -i --to-stdout "first_stage_ramdisk/fstab.ranchu" < "$TEST_CPIO" 2>/dev/null | grep -qE '^[[:space:]]*(product|system_ext)[[:space:]]'; then
+    echo "ERROR: Patched ramdisk_ksu.img first_stage_ramdisk/fstab.ranchu still references product/system_ext!"
+    exit 1
+  fi
 fi
 rm -f "$TEST_CPIO"
 
@@ -94,4 +106,4 @@ if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
   exit 1
 fi
 cp "$APK_SRC" "$APK_OUT_DIR/KernelSU.apk"
-echo "KernelSU LKM ramdisk_ksu.img and ramdisk_stock.img verified cleanly."
+echo "KernelSU LKM ramdisk_ksu.img and ramdisk_stock.img verified cleanly ($VM_MODE)."

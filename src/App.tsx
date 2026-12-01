@@ -14,12 +14,14 @@ import {
 } from 'lucide-react';
 import {
   ASSERTION_MATRIX,
+  BuildTarget,
   DEFAULT_PIPELINE_CONFIG,
   EmulatorTrack,
   GkiPreference,
   GpuBackend,
   MachineType,
   PipelineConfig,
+  SysimgSource,
   getAllGeneratedFiles,
 } from './generators/pipelineTemplates';
 import { buildZipBlob } from './utils/zipBuilder';
@@ -92,70 +94,81 @@ export default function App() {
     }
   }, [config.gsiUrl]);
 
+  const activeVmMode = config.buildTarget === 'google-a17-pure' ? 'google-a17-pure' : 'pixelos-gsi';
+  const activeTcgThread = config.tcgMultiThread ? 'multi' : 'single';
+
   const stages: StageSpec[] = useMemo(
     () => [
       {
         id: 1,
         title: `01. Runner Cleanup & Emulator (${config.emulatorTrack})`,
         summary:
-          `Reclaims ~20 GB on ubuntu-latest, verifies HTTP 200 and resolves Emulator track ${config.emulatorTrack} (v37.3.10 -> v32.1.15 fallback), copies SwiftShader DLLs into QEMU dir, and downloads GSI + platform-tools.`,
-        inputs: config.gsiUrl,
-        outputs: `qemu/windows-x86_64/qemu-system-aarch64(-headless).exe (${config.emulatorTrack}) · libEGL.dll · rom_data/kernel-ranchu`,
+          `Reclaims ~20 GB on ubuntu-latest, validates target matrix (${config.buildTarget}), resolves Emulator track ${config.emulatorTrack} (v37.3.10 -> v32.1.15 fallback), verifies SwiftShader + DX11 ANGLE DLLs, and fetches GSI when needed.`,
+        inputs: config.buildTarget === 'google-a17-pure' ? `Google Sysimg: ${config.sysimgSource}` : config.gsiUrl,
+        outputs: `qemu/windows-x86_64/qemu-system-aarch64(-headless).exe (${config.emulatorTrack}) · gles_swiftshader & gles_angle · kernel-ranchu`,
         commands: [
           'curl -sIL -o /dev/null -w "%{http_code}" https://dl.google.com/android/repository/emulator-windows_x64-16970787.zip',
-          'aria2c -x 8 -s 8 --user-agent="Wget/1.21.4" "$GSI_URL"',
-          `python3 scripts/resolve_sdk.py --gki-preference ${config.gkiPreference} --emulator-track ${config.emulatorTrack}`,
+          ...(config.buildTarget !== 'google-a17-pure'
+            ? ['aria2c -x 8 -s 8 --user-agent="Wget/1.21.4" "$GSI_URL"']
+            : ['# Skips fetch_gsi.sh when vm_mode == google-a17-pure']),
+          `python3 scripts/resolve_sdk.py --vm-mode ${activeVmMode} --sysimg-source ${config.sysimgSource} --gki-preference ${config.gkiPreference} --ksu-release ${config.ksuReleaseTag} --emulator-track ${config.emulatorTrack}`,
         ],
         criticalGuard:
-          'Forces SwiftShader DLLs inside emulator/qemu/windows-x86_64/ and verifies both Qt6 (v37+) and Qt5 (v32.x) DLL pairs.',
+          'Verifies both Qt6 (v37+) and Qt5 (v32.x) DLL pairs and isolates gles_swiftshader vs gles_angle so neither shadows the other.',
       },
       {
         id: 2,
-        title: '02. GSI Dissection & 2GB Userdata',
+        title: '02. Partition Prep & 2GB Userdata',
         summary:
-          'Converts sparse GSI via simg2img, unpacks super.img if present, verifies ext4/erofs superblock -> gsi_system.raw, and formats a 2 GB encrypt/quota userdata.img.',
-        inputs: 'gsi_input.img (decompressed raw or sparse)',
-        outputs: 'rom_data/gsi_system.raw · rom_data/userdata.img (2 GB virtual cap)',
+          config.buildTarget === 'google-a17-pure'
+            ? 'Preserves untouched Google Android 17 super system.img, vendor.img, VerifiedBootParams.textproto, and native 6.12 kernel while provisioning a clean 2 GB encrypt/quota userdata.img.'
+            : 'Preserves OneOS PixelOS 17 GSI system payload intact, extracts ONLY kernel/ramdisk/vendor/dlkm from lightest Pure AOSP base, and formats a 2 GB encrypt/quota userdata.img.',
+        inputs: config.buildTarget === 'google-a17-pure' ? 'Official Google API 37 Ranchu system-image' : 'gsi_input.img (OneOS PixelOS 17 GSI)',
+        outputs: config.buildTarget === 'google-a17-pure' ? 'Untouched system.img + vendor.img + VerifiedBootParams.textproto + 2GB userdata.img' : 'rom_data/gsi_system.raw + AOSP Ranchu vendor/kernel + 2GB userdata.img',
         commands: [
-          'simg2img gsi_input.img gsi_raw.img && rm -f gsi_input.img',
-          'python3 scripts/lpunpack.py gsi_raw.img rom_data system',
+          ...(config.buildTarget !== 'google-a17-pure'
+            ? [
+                'simg2img gsi_input.img gsi_raw.img && rm -f gsi_input.img',
+                'python3 scripts/lpunpack.py gsi_raw.img rom_data system',
+              ]
+            : ['# Keeps native Google system.img & vendor.img untouched']),
           'truncate -s 2G userdata.img && mkfs.ext4 -F -b 4096 -O encrypt,quota -L data userdata.img',
         ],
         criticalGuard:
-          'Prevents Windows 7-Zip sparse expansion bloat; first-boot Start_PixelOS17.bat runs NTFS compact /c.',
+          'Prevents Windows 7-Zip sparse expansion bloat; Start_PixelOS17.bat and PixelOS_Launcher.exe run NTFS compact /c on first boot.',
       },
       {
         id: 3,
-        title: '03. SEPolicy 3.10 Precompile & KernelSU LKM',
+        title: '03. Mode-Aware SEPolicy & KernelSU LKM',
         summary:
-          'Pairs pure-system MysticGSI with AOSP Ranchu kernel/vendor/dlkm, patches fstab.ranchu & API 37 ADB scripts, precompiles SELinux CILs via secilc 3.10 (+ Invalid policycap fallback) with synced .sha256 stamps, builds GPT+AVB0(flags=3)+super system.img, and patches ramdisk_ksu.img.',
-        inputs: `GKI Policy: ${config.gkiPreference}`,
-        outputs: 'rom_data/system.img (GPT+super) · precompiled_sepolicy · ramdisk_ksu.img',
+          `Fetches .ko + ksud + APK from single tiann/KernelSU release (${config.ksuReleaseTag}), verifies ELF .modinfo vermagic against native kernel-ranchu, builds ramdisk_stock.img & ramdisk_ksu.img, and runs SELinux 3.10 CIL precompile when vm_mode=pixelos-gsi.`,
+        inputs: `GKI Policy: ${config.gkiPreference} · KSU: ${config.ksuReleaseTag}`,
+        outputs: 'rom_data/ramdisk_stock.img · rom_data/ramdisk_ksu.img · tools/apk/KernelSU.apk',
         commands: [
-          '/usr/local/bin/secilc -m -M true -G -N -c 33 -f /dev/null -o precompiled_sepolicy ... + sync .sha256',
-          'Patch vendor/ramdisk fstab.ranchu & relocate init.adb-setup/start.ranchu.sh',
+          'Verify .ko ELF .modinfo vermagic= matches kernel-ranchu KMI (android16-6.12)',
           'ksud boot-patch -b ramdisk_stock.img -m kernelsu.ko --kmi "$KMI" --ramdisk --out-name ramdisk_ksu.img',
+          'Assert kernelsu.ko byte size inside ramdisk_ksu.img CPIO == downloaded .ko size',
         ],
         criticalGuard:
-          'Supports Android 17 policycaps (functionfs_seclabel) via SELinux 3.10 + dynamic fallback; skips broken guest /system/bin/secilc EL0 execution cleanly.',
+          'Enforces single-release KSU LKM/ksud/APK alignment and clean ramdisk_stock.img fallback so Stock & KernelSU modes both boot cleanly.',
       },
       {
         id: 4,
-        title: '04. Dynamic SDK, WiFi/Audio QEMU & 7z',
+        title: '04. Safe Ranchu Launch, Auto-Fallback & 7z',
         summary:
-          `Writes API-matched SDK skeleton without VerifiedBootParams.textproto, launches qemu-system-aarch64(-headless).exe with -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''}, VirtioWifi + VirtioSndCard + DNS 8.8.8.8, and -mx=1 split 7z.`,
-        inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · ${config.machineType} · -gpu ${config.gpuBackend}`,
-        outputs: `Start_PixelOS17.bat + PixelOS_Launcher_Portable.zip + PixelOS17_Portable.7z.001+`,
+          `Writes generic_arm64 config.ini (vm.heapSize=576), launches qemu-system-aarch64(-headless).exe with -machine type=${config.machineType} -accel tcg,thread=${activeTcgThread}${config.cpuMax ? ' -cpu max' : ''} and -gpu ${config.gpuBackend} for i5-3475S + Intel HD 4000, and splits -mx=1 7z volumes < 1.9 GB.`,
+        inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · ${config.machineType} · tcg=${activeTcgThread} · -gpu ${config.gpuBackend}`,
+        outputs: `${config.buildTarget === 'google-a17-pure' ? 'Google_Android17_Portable' : 'PixelOS17_Portable'}.7z.* + Start_PixelOS17.bat + PixelOS_Launcher.exe`,
         commands: [
-          `qemu-system-aarch64-headless.exe -avd PixelOS17 -sysdir rom_data -gpu ${config.gpuBackend} -accel off -dns-server 8.8.8.8,1.1.1.1 -show-kernel${config.verboseKmsg ? ' -verbose' : ''}${config.selinuxPermissive ? ' -selinux permissive' : ''} -qemu -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''} -no-reboot`,
-          `scrcpy.exe --video-codec=h264 --max-fps=60 --video-bit-rate=8M --render-driver=direct3d --no-audio`,
-          `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PixelOS17_Portable.7z PixelOS17_Portable`,
+          `qemu-system-aarch64-headless.exe -avd PixelOS17 -sysdir rom_data -gpu ${config.gpuBackend} -accel off -dns-server 8.8.8.8,1.1.1.1 -show-kernel${config.verboseKmsg ? ' -verbose' : ''}${config.selinuxPermissive ? ' -selinux permissive' : ''} -qemu -machine type=${config.machineType}${config.cpuMax ? ' -cpu max' : ''} -accel tcg,thread=${activeTcgThread} -no-reboot`,
+          'Start_PixelOS17.bat --stock | --safe | --turbo | --angle | --swiftshader',
+          `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PortableVM.7z PortableVM`,
         ],
         criticalGuard:
-          'Auto-triggers on push to main/master; verifies PE32+ binaries, Qt5/Qt6 DLLs, precompiled_sepolicy (0xf97cff8c), relocated ADB scripts, and .7z.* < 1.9 GB.',
+          'PixelOS Launcher watches 30s post-audit-1403 stalls and auto-restarts once in Safe Mode (Stock ramdisk + Ranchu single-thread + SwiftShader).',
       },
     ],
-    [config],
+    [config, activeVmMode, activeTcgThread],
   );
 
   const selectedStage = useMemo(
@@ -311,8 +324,26 @@ export default function App() {
 
           <div className="mt-4 space-y-4">
             <div>
+              <label htmlFor="build-target" className="block text-xs font-medium text-slate-700 mb-1.5">
+                Portable VM Build Target
+              </label>
+              <select
+                id="build-target"
+                value={config.buildTarget}
+                onChange={(e) =>
+                  setConfig((prev) => ({ ...prev, buildTarget: e.target.value as BuildTarget }))
+                }
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="pixelos-gsi">PixelOS 17 GSI + Pure AOSP Kernel/Vendor</option>
+                <option value="google-a17-pure">Google Android 17 Pure (Full Official)</option>
+                <option value="both">Both VMs (Parallel Matrix Jobs)</option>
+              </select>
+            </div>
+
+            <div>
               <label htmlFor="gsi-url" className="block text-xs font-medium text-slate-700 mb-1.5">
-                GSI Direct Download URL
+                PixelOS 17 GSI Download URL
               </label>
               <textarea
                 id="gsi-url"
@@ -341,6 +372,25 @@ export default function App() {
             </div>
 
             <div>
+              <label htmlFor="sysimg-source" className="block text-xs font-medium text-slate-700 mb-1.5">
+                Ranchu Base Sysimg Priority
+              </label>
+              <select
+                id="sysimg-source"
+                value={config.sysimgSource}
+                onChange={(e) =>
+                  setConfig((prev) => ({ ...prev, sysimgSource: e.target.value as SysimgSource }))
+                }
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="aosp-default-first">Pure AOSP First (Lightest, Recommended)</option>
+                <option value="aosp-default-only">Pure AOSP Only (Strict)</option>
+                <option value="google-apis-first">Google APIs First (Fallback AOSP)</option>
+                <option value="google-apis-only">Google APIs Only</option>
+              </select>
+            </div>
+
+            <div>
               <label htmlFor="gki-policy" className="block text-xs font-medium text-slate-700 mb-1.5">
                 GKI Kernel &amp; KernelSU Fallback
               </label>
@@ -359,6 +409,22 @@ export default function App() {
                 <option value="6.6-only">Android 15/16 GKI 6.6 only</option>
                 <option value="6.1-only">Android 14 GKI 6.1 only</option>
               </select>
+            </div>
+
+            <div>
+              <label htmlFor="ksu-release" className="block text-xs font-medium text-slate-700 mb-1.5">
+                KernelSU Release Tag
+              </label>
+              <input
+                id="ksu-release"
+                type="text"
+                value={config.ksuReleaseTag}
+                onChange={(e) =>
+                  setConfig((prev) => ({ ...prev, ksuReleaseTag: e.target.value.trim() || 'latest' }))
+                }
+                placeholder="latest or v3.3.1"
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -391,8 +457,8 @@ export default function App() {
                   }
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
-                  <option value="virt">virt (WiFi + Audio - Rec.)</option>
-                  <option value="ranchu">ranchu (Non-PCI)</option>
+                  <option value="ranchu">ranchu (Safe Default)</option>
+                  <option value="virt">virt (Experimental)</option>
                 </select>
               </div>
             </div>
@@ -433,7 +499,7 @@ export default function App() {
 
             <div>
               <label htmlFor="gpu-backend" className="block text-xs font-medium text-slate-700 mb-1.5">
-                GPU Renderer (HD 2500 Target)
+                GPU Renderer (Intel HD 4000 0x0162)
               </label>
               <select
                 id="gpu-backend"
@@ -444,7 +510,7 @@ export default function App() {
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
               >
                 <option value="swiftshader_indirect">swiftshader_indirect (Safe CPU)</option>
-                <option value="angle_indirect">angle_indirect (DX11)</option>
+                <option value="angle_indirect">angle_indirect (DX11 HD 4000)</option>
                 <option value="host">host (Native OpenGL)</option>
               </select>
             </div>
@@ -488,7 +554,7 @@ export default function App() {
 
             <div className="pt-2 border-t border-slate-200 space-y-2.5">
               <label className="flex items-center justify-between gap-2 text-sm text-slate-700 cursor-pointer">
-                <span>ARM64 -cpu max (LSE/PAC/BTI)</span>
+                <span>ARM64 -cpu max (Experimental)</span>
                 <input
                   type="checkbox"
                   checked={config.cpuMax}
@@ -518,7 +584,7 @@ export default function App() {
               </label>
 
               <label className="flex items-center justify-between gap-2 text-sm text-slate-700 cursor-pointer">
-                <span>QEMU TCG multi-thread</span>
+                <span>QEMU TCG multi-thread (Turbo)</span>
                 <input
                   type="checkbox"
                   checked={config.tcgMultiThread}
@@ -557,12 +623,14 @@ export default function App() {
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
               <div>
                 <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 max-w-2xl [text-wrap:balance]">
-                  PixelOS 17 Portable Android VM Pipeline
+                  PixelOS 17 &amp; Google Android 17 Portable VM Pipeline
                 </h1>
                 <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500">
-                  <span>GitHub Actions ubuntu-latest</span>
+                  <span>Target: {config.buildTarget}</span>
                   <span aria-hidden="true">·</span>
-                  <span>ARM64 Ranchu + tiann/KernelSU LKM</span>
+                  <span>i5-3475S + HD 4000 (0x0162)</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{config.machineType} / tcg={activeTcgThread}</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">
                     {config.vmCores} Cores / {config.memoryMb} MB / {config.gpuBackend}
