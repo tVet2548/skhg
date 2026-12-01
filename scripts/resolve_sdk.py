@@ -295,19 +295,36 @@ def extract_kmi_from_kernel(kernel_path: str) -> str:
     raise RuntimeError(f"Failed to extract GKI KMI string from {kernel_path}")
 
 
-def _match_ksu_release_assets(rel: dict, kmi: str) -> dict | None:
+def _extract_ramdisk_ko_vermagic(ramdisk_path: str | None) -> str | None:
+    if not ramdisk_path or not os.path.isfile(ramdisk_path):
+        return None
+    try:
+        streams = _decode_ramdisk_streams(Path(ramdisk_path).read_bytes())
+        for stream in streams:
+            for _, name, data in _parse_cpio_newc(stream):
+                if name.endswith(".ko") and data.startswith(b"\x7fELF"):
+                    m = re.search(rb"vermagic=([^\x00]+)", data)
+                    if m:
+                        return m.group(1).decode("utf-8", errors="replace")
+    except Exception as exc:
+        print(f"Note: could not inspect stock ramdisk module vermagic: {exc}")
+    return None
+
+
+def _match_ksu_release_assets(rel: dict, kmi: str, expected_page_size: str = "4k") -> dict | None:
     if rel.get("draft") or rel.get("prerelease"):
         return None
     assets = rel.get("assets", [])
-    ko_asset = None
+    ko_candidates: list[tuple[int, dict]] = []
     ksud_asset = None
     apk_asset = None
     for a in assets:
         name = a.get("name", "")
+        low = name.lower()
         if (
             name.endswith("_kernelsu.ko")
-            and "x86_64" not in name
-            and "riscv64" not in name
+            and "x86_64" not in low
+            and "riscv64" not in low
             and (
                 name == f"{kmi}_kernelsu.ko"
                 or name.startswith(f"lkm-aarch64-{kmi}_")
@@ -315,28 +332,39 @@ def _match_ksu_release_assets(rel: dict, kmi: str) -> dict | None:
                 or re.search(rf"(^|[^0-9]){re.escape(kmi)}([^0-9]|$)", name)
             )
         ):
-            if ko_asset is None or "aarch64" in name or "arm64" in name:
-                ko_asset = a
+            is_16k = ("-16k" in low) or ("_16k" in low)
+            if expected_page_size == "4k" and is_16k:
+                continue
+            score = 0
+            if "aarch64" in low or "arm64" in low:
+                score += 10
+            if expected_page_size == "16k" and is_16k:
+                score += 20
+            elif expected_page_size == "4k" and not is_16k:
+                score += 5
+            ko_candidates.append((score, a))
         elif (
-            "ksud" in name
-            and "x86_64" in name
-            and "linux" in name
-            and "musl" in name
-            and not name.endswith((".asc", ".sha256", ".sig"))
+            "ksud" in low
+            and "x86_64" in low
+            and "linux" in low
+            and "musl" in low
+            and not low.endswith((".asc", ".sha256", ".sig"))
         ):
             ksud_asset = a
         elif (
             not ksud_asset
-            and "ksud" in name
-            and ("x86_64" in name or "amd64" in name)
-            and "linux" in name
-            and "android" not in name
-            and not name.endswith((".asc", ".sha256", ".sig"))
+            and "ksud" in low
+            and ("x86_64" in low or "amd64" in low)
+            and "linux" in low
+            and "android" not in low
+            and not low.endswith((".asc", ".sha256", ".sig"))
         ):
             ksud_asset = a
-        elif name.startswith("KernelSU_") and name.endswith(".apk"):
-            if apk_asset is None or "debug" not in name.lower():
+        elif low.startswith("kernelsu") and low.endswith(".apk"):
+            if apk_asset is None or "debug" not in low:
                 apk_asset = a
+
+    ko_asset = max(ko_candidates, key=lambda item: item[0])[1] if ko_candidates else None
     if ko_asset and ksud_asset and apk_asset:
         return {
             "tag": rel["tag_name"],
@@ -350,7 +378,9 @@ def _match_ksu_release_assets(rel: dict, kmi: str) -> dict | None:
     return None
 
 
-def fetch_official_ksu_assets(kmi: str, release_tag: str = "latest") -> dict | None:
+def fetch_official_ksu_assets(
+    kmi: str, release_tag: str = "latest", expected_page_size: str = "4k"
+) -> dict | None:
     headers = {"User-Agent": "PixelOS-Portable-Builder/1.0"}
     gh_token = os.environ.get("GITHUB_TOKEN", "")
     if gh_token:
@@ -360,7 +390,7 @@ def fetch_official_ksu_assets(kmi: str, release_tag: str = "latest") -> dict | N
     if tag_clean and tag_clean.lower() != "latest":
         try:
             rel = json.loads(fetch_bytes(KSU_RELEASE_TAG_API.format(tag=tag_clean), headers=headers))
-            matched = _match_ksu_release_assets(rel, kmi)
+            matched = _match_ksu_release_assets(rel, kmi, expected_page_size=expected_page_size)
             if matched:
                 return matched
             print(f"Pinned KernelSU release '{tag_clean}' missing complete triple for KMI '{kmi}'.")
@@ -375,33 +405,62 @@ def fetch_official_ksu_assets(kmi: str, release_tag: str = "latest") -> dict | N
         if rel.get("draft") or rel.get("prerelease"):
             continue
         checked_tags.append(rel.get("tag_name", "?"))
-        matched = _match_ksu_release_assets(rel, kmi)
+        matched = _match_ksu_release_assets(rel, kmi, expected_page_size=expected_page_size)
         if matched:
             return matched
     print(f"Checked tiann/KernelSU releases {checked_tags} for KMI '{kmi}': no complete LKM asset triple found.")
     return None
 
 
-def verify_ko_matches_kmi(ko_path: str, expected_kmi: str) -> None:
-    """Validates kernelsu.ko ELF magic and embedded .modinfo vermagic against expected GKI KMI."""
+def verify_ko_matches_kmi(
+    ko_path: str,
+    expected_kmi: str,
+    expected_page_size: str = "4k",
+    stock_vermagic: str | None = None,
+) -> None:
+    """Validates kernelsu.ko ELF EM_AARCH64 header and GKI .modinfo vermagic (supports GKI 6.12 -4k utsrelease)."""
     data = Path(ko_path).read_bytes()
-    if not data.startswith(b"\x7fELF"):
+    if not data.startswith(b"\x7fELF") or len(data) < 24:
         raise RuntimeError(f"{ko_path} is not a valid ELF kernel module")
+    if data[4] != 2 or data[5] != 1:
+        raise RuntimeError(f"{ko_path} is not 64-bit little-endian ELF (class={data[4]}, data={data[5]})")
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 183:  # EM_AARCH64
+        raise RuntimeError(f"{ko_path} is not EM_AARCH64 (e_machine={e_machine})")
+
     m = re.search(rb"vermagic=([^\x00]+)", data)
     if not m:
         print(f"Warning: vermagic entry not found in {ko_path}; relying on release asset KMI '{expected_kmi}'.")
         return
-    vermagic = m.group(1).decode("utf-8", errors="replace")
-    print(f"Verified kernelsu.ko vermagic: {vermagic}")
-    # expected_kmi format: e.g. 'android16-6.12' -> check '6.12' and 'android16' (or exact kmi substring)
+    vermagic = m.group(1).decode("utf-8", errors="replace").strip()
+    print(f"Verified kernelsu.ko ELF EM_AARCH64 vermagic: {vermagic}")
+
+    if "aarch64" not in vermagic.lower():
+        raise RuntimeError(f"kernelsu.ko vermagic architecture mismatch: '{vermagic}'")
+
     kmi_parts = expected_kmi.split("-", 1)
-    if expected_kmi in vermagic:
-        return
-    if len(kmi_parts) == 2 and kmi_parts[0] in vermagic and kmi_parts[1] in vermagic:
-        return
-    raise RuntimeError(
-        f"kernelsu.ko vermagic mismatch! Expected KMI '{expected_kmi}', got '{vermagic}'"
-    )
+    expected_android = kmi_parts[0] if len(kmi_parts) == 2 else ""
+    expected_kver = kmi_parts[1] if len(kmi_parts) == 2 else expected_kmi
+
+    if not re.match(rf"^{re.escape(expected_kver)}(\.|$|-)", vermagic):
+        raise RuntimeError(
+            f"kernelsu.ko kernel version mismatch! Expected '{expected_kver}.*' (from KMI '{expected_kmi}'), got '{vermagic}'"
+        )
+
+    # GKI 6.12+ modules use '6.12.76-4k ...' without 'android16' in utsrelease; reject only if a DIFFERENT androidNN tag appears.
+    found_android = re.search(r"\b(android\d+)\b", vermagic)
+    if found_android and expected_android and found_android.group(1) != expected_android:
+        raise RuntimeError(
+            f"kernelsu.ko Android KMI branch mismatch! Expected '{expected_android}', got '{found_android.group(1)}' in '{vermagic}'"
+        )
+
+    is_16k = bool(re.search(r"[-_]16k\b", vermagic))
+    if expected_page_size == "4k" and is_16k:
+        raise RuntimeError(f"kernelsu.ko page-size mismatch! Expected 4k, got 16k module '{vermagic}'")
+    if expected_page_size == "16k" and not is_16k and "-4k" in vermagic:
+        raise RuntimeError(f"kernelsu.ko page-size mismatch! Expected 16k, got 4k module '{vermagic}'")
+    if stock_vermagic:
+        print(f"Stock Ranchu module reference vermagic: {stock_vermagic}")
 
 
 # ==============================================================================
@@ -1427,13 +1486,18 @@ def main() -> None:
             shutil.rmtree(extract_tmp)
             continue
 
-        ksu_assets = fetch_official_ksu_assets(kmi, release_tag=args.ksu_release)
+        cand_rd = os.path.join(extract_tmp, "ramdisk.img")
+        cand_vermagic = _extract_ramdisk_ko_vermagic(cand_rd)
+        cand_page_size = "16k" if (cand_vermagic and re.search(r"[-_]16k\b", cand_vermagic)) else "4k"
+        ksu_assets = fetch_official_ksu_assets(
+            kmi, release_tag=args.ksu_release, expected_page_size=cand_page_size
+        )
         if ksu_assets:
-            print(f"Matched KMI '{kmi}' with official tiann/KernelSU {ksu_assets['tag']} (source={cand['source']})!")
+            print(f"Matched KMI '{kmi}' (page={cand_page_size}) with official tiann/KernelSU {ksu_assets['tag']} (source={cand['source']})!")
             matched = {"kmi": kmi, "api": cand["api"], "source": cand["source"], **ksu_assets}
             break
         else:
-            print(f"No prebuilt tiann/KernelSU .ko found for KMI '{kmi}' (release={args.ksu_release}). Falling back...")
+            print(f"No prebuilt tiann/KernelSU .ko found for KMI '{kmi}' (release={args.ksu_release}, page={cand_page_size}). Falling back...")
             shutil.rmtree(extract_tmp)
 
     if not matched:
@@ -1563,12 +1627,23 @@ def main() -> None:
             preserve_existing_build_prop=False,
         )
 
+    ramdisk_stock = os.path.join(rom_data_out, "ramdisk_stock.img")
+    stock_vermagic = _extract_ramdisk_ko_vermagic(ramdisk_stock)
+    expected_page_size = "16k" if (stock_vermagic and re.search(r"[-_]16k\b", stock_vermagic)) else "4k"
+
     ko_dest = os.path.join(args.ksu_workdir, "kernelsu.ko")
     ksud_dest = os.path.join(args.ksu_workdir, "ksud")
     apk_dest = os.path.join(args.ksu_workdir, matched["apk_name"])
     download_file(matched["ko_url"], ko_dest)
-    verify_ko_matches_kmi(ko_dest, matched["kmi"])
+    verify_ko_matches_kmi(
+        ko_dest,
+        matched["kmi"],
+        expected_page_size=expected_page_size,
+        stock_vermagic=stock_vermagic,
+    )
     download_file(matched["ksud_url"], ksud_dest)
+    if not Path(ksud_dest).read_bytes()[:4].startswith(b"\x7fELF"):
+        raise RuntimeError(f"Downloaded ksud asset ({matched['ksud_name']}) is not an x86_64 ELF binary!")
     os.chmod(ksud_dest, 0o755)
     download_file(matched["apk_url"], apk_dest)
 

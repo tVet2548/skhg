@@ -30,6 +30,7 @@ PATCH_OUT="$KSU_WORKDIR/patched_out"
 mkdir -p "$PATCH_OUT"
 
 echo "=== Running official tiann/KernelSU ksud boot-patch --ramdisk (KMI: $KMI) ==="
+echo "ksud binary: $(file -b "$KSUD")"
 "$KSUD" boot-patch \
   -b "$RAMDISK_STOCK" \
   -m "$KSU_KO" \
@@ -100,7 +101,16 @@ if [ "$VM_MODE" = "pixelos-gsi" ]; then
 fi
 rm -f "$TEST_CPIO"
 
-APK_SRC=$(find "$KSU_WORKDIR" -maxdepth 1 -type f -name 'KernelSU_*.apk' | head -n1)
+APK_SRC=""
+if [ -f "$KSU_WORKDIR/meta.json" ]; then
+  APK_NAME=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get('apk_name',''))" "$KSU_WORKDIR/meta.json" 2>/dev/null || true)
+  if [ -n "$APK_NAME" ] && [ -f "$KSU_WORKDIR/$APK_NAME" ]; then
+    APK_SRC="$KSU_WORKDIR/$APK_NAME"
+  fi
+fi
+if [ -z "$APK_SRC" ]; then
+  APK_SRC=$(find "$KSU_WORKDIR" -maxdepth 1 -type f -iname '*kernelsu*.apk' | head -n1 || true)
+fi
 if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
   echo "ERROR: KernelSU manager APK missing in $KSU_WORKDIR"
   exit 1

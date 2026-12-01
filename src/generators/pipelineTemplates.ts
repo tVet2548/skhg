@@ -167,9 +167,9 @@ export const ASSERTION_MATRIX: AssertionRule[] = [
     id: 'kmi-match',
     stage: 'Stage 3: KernelSU',
     target: 'kernel-ranchu KMI vs tiann/KernelSU ELF .modinfo',
-    check: 'Regex Linux version X.Y.Z-androidNN-M -> fetch matching .ko + ksud + APK from single tiann/KernelSU release -> verify vermagic= in .ko ELF .modinfo',
-    threshold: '100% exact ARM64 KMI & vermagic match (default API 37.0 android16-6.12)',
-    onFailure: 'exit 1 if .ko vermagic mismatches or single release lacks KMI/ksud/APK triple',
+    check: 'Regex Linux version X.Y.Z-androidNN-M -> fetch 4k aarch64 .ko + ksud + APK from single release -> verify ELF EM_AARCH64, major.minor (6.12), 4k page size, and no conflicting androidNN tag in vermagic',
+    threshold: 'Valid EM_AARCH64 + matching 6.12-4k vermagic (supports GKI 6.12 utsrelease without androidNN literal)',
+    onFailure: 'exit 1 if ELF arch, kernel major.minor, page size, or androidNN branch mismatches',
   },
   {
     id: 'ramdisk-cpio',
