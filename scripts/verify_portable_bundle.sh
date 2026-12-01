@@ -168,7 +168,7 @@ try:
         capture_output=True,
         check=True,
     ).stdout
-    assert len(se_bin) > 1024 and se_bin[:4] == b"\x8c\x7c\xff\xf9", (
+    assert len(se_bin) > 1024 and struct.unpack_from("<I", se_bin, 0)[0] == 0xF97CFF8C, (
         f"vendor precompiled_sepolicy invalid (len={len(se_bin)}, magic={se_bin[:4].hex()})"
     )
 

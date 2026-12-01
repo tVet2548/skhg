@@ -878,14 +878,18 @@ def compile_and_sync_sepolicy(gsi_system_path: str, vendor_part_path: str, workd
         else plat_vers
     )
 
+    SELINUX_POLICYDB_MAGIC = 0xF97CFF8C
     policy_vers = 33
     orig_precompiled = vendor_se / "precompiled_sepolicy"
     if orig_precompiled.is_file():
-        hdr = orig_precompiled.read_bytes()[:20]
-        if len(hdr) >= 16 and hdr[:4] == b"\x8c\x7c\xff\xf9":
-            parsed_ver = struct.unpack_from("<I", hdr, 12)[0]
-            if 15 <= parsed_ver <= 45:
-                policy_vers = parsed_ver
+        hdr = orig_precompiled.read_bytes()[:64]
+        if len(hdr) >= 20 and struct.unpack_from("<I", hdr, 0)[0] == SELINUX_POLICYDB_MAGIC:
+            str_len = struct.unpack_from("<I", hdr, 4)[0]
+            ver_off = 8 + str_len
+            if str_len <= 32 and ver_off + 4 <= len(hdr):
+                parsed_ver = struct.unpack_from("<I", hdr, ver_off)[0]
+                if 15 <= parsed_ver <= 45:
+                    policy_vers = parsed_ver
 
     plat_cil = sys_se / "plat_sepolicy.cil"
     if not plat_cil.is_file():
@@ -989,9 +993,12 @@ def compile_and_sync_sepolicy(gsi_system_path: str, vendor_part_path: str, workd
                     *[str(p) for p in cil_list],
                 ]
                 proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                out_bytes_len = out_policy.stat().st_size if out_policy.is_file() else 0
+                out_magic_hex = ""
                 if proc.returncode == 0 and out_policy.is_file():
                     blob = out_policy.read_bytes()
-                    if len(blob) > 1024 and blob[:4] == b"\x8c\x7c\xff\xf9":
+                    out_magic_hex = blob[:4].hex()
+                    if len(blob) > 1024 and struct.unpack_from("<I", blob, 0)[0] == SELINUX_POLICYDB_MAGIC:
                         extra = f", stripped_caps={sorted(stripped_caps)}" if stripped_caps else ""
                         compiled_tier = (
                             f"{tier_name}, policyvers={pver}, plat_vers={plat_vers}, size={len(blob)}{extra}"
@@ -999,6 +1006,11 @@ def compile_and_sync_sepolicy(gsi_system_path: str, vendor_part_path: str, workd
                         break
 
                 err_out = (proc.stderr or proc.stdout).strip()
+                if not err_out and proc.returncode == 0:
+                    err_out = (
+                        f"unexpected output binary (exists={out_policy.is_file()}, "
+                        f"size={out_bytes_len}, magic=0x{out_magic_hex})"
+                    )
                 last_err = f"[{tier_name} c={pver}] rc={proc.returncode}: {err_out[:400]}"
                 bad_caps = set(re.findall(r"Invalid policycap \(([^)]+)\)", err_out))
                 if bad_caps and not bad_caps.issubset(stripped_caps):
