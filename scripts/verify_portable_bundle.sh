@@ -211,7 +211,10 @@ if vm_mode == "pixelos-gsi":
             "/system_ext/bin/init.adb-start.ranchu.sh",
         ):
             assert unpatched not in init_rc, f"init.ranchu.rc still references {unpatched}"
-        print("Verified vendor precompiled_sepolicy (0xf97cff8c), sha256 stamp, and relocated ADB scripts.")
+        assert "PIXELOS_SECOND_STAGE_TRACE_AND_ADB" in init_rc, (
+            "init.ranchu.rc missing second_stage loglevel/kmsg trace & early ADB hooks"
+        )
+        print("Verified vendor precompiled_sepolicy (0xf97cff8c), sha256 stamp, relocated ADB scripts, and second_stage trace hooks.")
     finally:
         if os.path.exists(tmp_vendor):
             os.remove(tmp_vendor)

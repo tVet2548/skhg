@@ -62,7 +62,7 @@ RECORDING_DIR = BASE_DIR / "recordings"
 EXPAND_PENDING_FLAG = ROM_DATA_DIR / ".expand_userdata_pending"
 
 HOST_CPU_MAX = max(1, os.cpu_count() or 4)
-DEFAULT_CORES = min(4, HOST_CPU_MAX)
+DEFAULT_CORES = min(3, HOST_CPU_MAX)
 
 RESOLUTION_PRESETS: dict[str, tuple[int, int, int] | None] = {
     "Native / Default": None,
@@ -74,7 +74,7 @@ RESOLUTION_PRESETS: dict[str, tuple[int, int, int] | None] = {
 
 DEFAULT_CONFIG: dict = {
     "cpu_cores": DEFAULT_CORES,
-    "ram_mb": 3072,
+    "ram_mb": 2560,
     "resolution_preset": "Native / Default",
     "custom_width": 1080,
     "custom_height": 2400,
@@ -93,7 +93,7 @@ DEFAULT_CONFIG: dict = {
     "gpu_backend": "swiftshader_indirect",
     "verbose_kmsg": True,
     "selinux_permissive": True,
-    "qemu_profile": "ranchu_safe",
+    "qemu_profile": "virt_compat",
     "scrcpy_bitrate": "8M",
     "scrcpy_max_fps": 60,
 }
@@ -126,20 +126,24 @@ def load_config() -> dict:
                 cfg.update(loaded)
         except Exception:
             pass
-    # Migrate legacy unstable virt_minimal / virt_standard profiles to Ranchu safe baseline
-    legacy_profile = cfg.get("qemu_profile", "ranchu_safe")
-    if legacy_profile == "virt_minimal":
-        cfg["qemu_profile"] = "ranchu_safe"
+    # Migrate legacy Ranchu/Virt profiles that crash with 'PCI bus not available' on Emulator v37
+    legacy_profile = cfg.get("qemu_profile", "virt_compat")
+    if legacy_profile in ("ranchu_safe", "ranchu_no_audio", "virt_minimal", "virt_standard"):
+        cfg["qemu_profile"] = "virt_lowmem" if legacy_profile == "ranchu_no_audio" else "virt_compat"
         cfg["tcg_mode"] = cfg.get("tcg_mode", "single")
         cfg["cpu_max"] = False
-    elif legacy_profile == "virt_standard":
+        if int(cfg.get("cpu_cores", DEFAULT_CORES)) >= 4:
+            cfg["cpu_cores"] = DEFAULT_CORES
+        if int(cfg.get("ram_mb", 2560)) == 3072:
+            cfg["ram_mb"] = 2560
+    if cfg.get("qemu_profile") not in ("virt_compat", "virt_lowmem", "ranchu_legacy"):
         cfg["qemu_profile"] = "virt_compat"
     if cfg.get("tcg_mode") not in ("single", "multi"):
         cfg["tcg_mode"] = "single"
     if cfg.get("gpu_backend") not in ("swiftshader_indirect", "angle_indirect"):
         cfg["gpu_backend"] = "swiftshader_indirect"
     cfg["cpu_cores"] = max(1, min(HOST_CPU_MAX, int(cfg.get("cpu_cores", DEFAULT_CORES))))
-    cfg["ram_mb"] = max(2048, min(16384, int(cfg.get("ram_mb", 3072))))
+    cfg["ram_mb"] = max(2048, min(16384, int(cfg.get("ram_mb", 2560))))
     return cfg
 
 
@@ -419,7 +423,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         # CPU Slider
         ctk.CTkLabel(hw_frame, text="Số nhân CPU:").grid(row=1, column=0, padx=14, pady=6, sticky="w")
-        self.cpu_val_label = ctk.CTkLabel(hw_frame, text="4 nhân", font=ctk.CTkFont(family="Consolas", weight="bold"))
+        self.cpu_val_label = ctk.CTkLabel(hw_frame, text=f"{DEFAULT_CORES} nhân", font=ctk.CTkFont(family="Consolas", weight="bold"))
         self.cpu_val_label.grid(row=1, column=2, padx=14, pady=6, sticky="e")
         self.cpu_slider = ctk.CTkSlider(
             hw_frame,
@@ -432,7 +436,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         # RAM Slider
         ctk.CTkLabel(hw_frame, text="Dung lượng RAM:").grid(row=2, column=0, padx=14, pady=6, sticky="w")
-        self.ram_val_label = ctk.CTkLabel(hw_frame, text="3072 MB", font=ctk.CTkFont(family="Consolas", weight="bold"))
+        self.ram_val_label = ctk.CTkLabel(hw_frame, text="2560 MB", font=ctk.CTkFont(family="Consolas", weight="bold"))
         self.ram_val_label.grid(row=2, column=2, padx=14, pady=6, sticky="e")
         self.ram_slider = ctk.CTkSlider(
             hw_frame,
@@ -515,7 +519,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         ctk.CTkSwitch(
             mod_frame,
-            text="Watchdog + Auto Safe-Fallback (Tự phục hồi nếu treo sau SELinux 30s)",
+            text="Watchdog + Auto Safe-Fallback (Tự hạ Virt Tối Giản nếu OOM, giữ KernelSU)",
             variable=self.auto_fallback_var,
             command=self._sync_ui_to_config,
         ).grid(row=3, column=0, padx=14, pady=2, sticky="w")
@@ -550,28 +554,28 @@ class PixelOSLauncherApp(ctk.CTk):
 
         ctk.CTkSwitch(
             mod_frame,
-            text="Hiện cửa sổ QEMU gốc (Debug khi theo dõi boot)",
+            text="Hiện cửa sổ QEMU gốc (Bắt buộc nếu dùng ANGLE DX11)",
             variable=self.show_qemu_var,
             command=self._sync_ui_to_config,
         ).grid(row=8, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
-            text="Bật -cpu max (Thử nghiệm LSE/PAC — tắt mặc định cho Ranchu)",
+            text="Bật -cpu max (Thử nghiệm LSE/PAC — tắt mặc định cho Virt/TCG)",
             variable=self.cpu_max_var,
             command=self._sync_ui_to_config,
         ).grid(row=9, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
-            text="TCG Multi-Thread (Thử nghiệm — tắt để tránh deadlock KernelSU)",
+            text="TCG Multi-Thread (Thử nghiệm — tắt để tránh treo second_stage)",
             variable=self.tcg_multi_var,
             command=self._sync_ui_to_config,
         ).grid(row=10, column=0, padx=14, pady=2, sticky="w")
 
         ctk.CTkSwitch(
             mod_frame,
-            text="Verbose Kernel & Init Logs (in log kernel/init live)",
+            text="Verbose Kernel & Init Logs (in full dmesg/second_stage live)",
             variable=self.verbose_kmsg_var,
             command=self._sync_ui_to_config,
         ).grid(row=11, column=0, padx=14, pady=2, sticky="w")
@@ -590,9 +594,9 @@ class PixelOSLauncherApp(ctk.CTk):
         self.qemu_profile_menu = ctk.CTkOptionMenu(
             qemu_row,
             values=[
-                "Ranchu An Toàn (Khuyên dùng - WiFi + Âm thanh)",
-                "Virt Tương Thích (PCI Virt + WiFi + Âm thanh)",
-                "Ranchu Không PCI (Legacy -no-audio)",
+                "Virt Chuẩn (Emulator 37 - WiFi + Âm thanh)",
+                "Virt Tối Giản (2GB/OOM Safe - Tắt WiFi & Âm thanh)",
+                "Ranchu Legacy (Chỉ dùng cho Emulator v32)",
             ],
             command=self._on_qemu_profile_change,
         )
@@ -653,7 +657,7 @@ class PixelOSLauncherApp(ctk.CTk):
 
         self.hw_summary_label = ctk.CTkLabel(
             action_bar,
-            text="ARM64 TCG (Single) · Ranchu · swiftshader_indirect",
+            text="ARM64 TCG (Single) · Virt · -gpu swiftshader_indirect",
             font=ctk.CTkFont(family="Consolas", size=11),
             text_color="#94A3B8",
         )
@@ -880,13 +884,13 @@ class PixelOSLauncherApp(ctk.CTk):
         self.verbose_kmsg_var.set(bool(self.cfg.get("verbose_kmsg", True)))
         self.selinux_permissive_var.set(bool(self.cfg.get("selinux_permissive", True)))
 
-        qemu_profile = self.cfg.get("qemu_profile", "ranchu_safe")
-        if qemu_profile == "ranchu_no_audio":
-            profile_label = "Ranchu Không PCI (Legacy -no-audio)"
-        elif qemu_profile == "virt_compat":
-            profile_label = "Virt Tương Thích (PCI Virt + WiFi + Âm thanh)"
+        qemu_profile = self.cfg.get("qemu_profile", "virt_compat")
+        if qemu_profile == "virt_lowmem":
+            profile_label = "Virt Tối Giản (2GB/OOM Safe - Tắt WiFi & Âm thanh)"
+        elif qemu_profile == "ranchu_legacy":
+            profile_label = "Ranchu Legacy (Chỉ dùng cho Emulator v32)"
         else:
-            profile_label = "Ranchu An Toàn (Khuyên dùng - WiFi + Âm thanh)"
+            profile_label = "Virt Chuẩn (Emulator 37 - WiFi + Âm thanh)"
         self.qemu_profile_menu.set(profile_label)
 
         gpu_backend = self.cfg.get("gpu_backend", "swiftshader_indirect")
@@ -902,8 +906,13 @@ class PixelOSLauncherApp(ctk.CTk):
         if not hasattr(self, "hw_summary_label"):
             return
         tcg_lbl = "Multi" if self.cfg.get("tcg_mode", "single") == "multi" else "Single"
-        prof = self.cfg.get("qemu_profile", "ranchu_safe")
-        mach_lbl = "Virt" if prof == "virt_compat" else "Ranchu"
+        prof = self.cfg.get("qemu_profile", "virt_compat")
+        if prof == "ranchu_legacy":
+            mach_lbl = "Ranchu"
+        elif prof == "virt_lowmem":
+            mach_lbl = "Virt (LowMem)"
+        else:
+            mach_lbl = "Virt"
         gpu_lbl = self.cfg.get("gpu_backend", "swiftshader_indirect")
         self.hw_summary_label.configure(text=f"ARM64 TCG ({tcg_lbl}) · {mach_lbl} · -gpu {gpu_lbl}")
 
@@ -959,12 +968,12 @@ class PixelOSLauncherApp(ctk.CTk):
         self._log(f"Đã chuyển chế độ boot sang: {choice}")
 
     def _on_qemu_profile_change(self, choice: str) -> None:
-        if "Không PCI" in choice:
-            self.cfg["qemu_profile"] = "ranchu_no_audio"
-        elif "Virt" in choice:
-            self.cfg["qemu_profile"] = "virt_compat"
+        if "Ranchu" in choice:
+            self.cfg["qemu_profile"] = "ranchu_legacy"
+        elif "Tối Giản" in choice or "LowMem" in choice:
+            self.cfg["qemu_profile"] = "virt_lowmem"
         else:
-            self.cfg["qemu_profile"] = "ranchu_safe"
+            self.cfg["qemu_profile"] = "virt_compat"
         self._update_hw_summary_label()
         save_config(self.cfg)
         self._log(f"Đã chuyển hồ sơ QEMU sang: {choice}")
@@ -974,6 +983,11 @@ class PixelOSLauncherApp(ctk.CTk):
         self._update_hw_summary_label()
         save_config(self.cfg)
         self._log(f"Đã chuyển GPU Renderer sang: {choice} ({self.cfg['gpu_backend']})")
+        if self.cfg["gpu_backend"] == "angle_indirect" and not bool(self.cfg.get("show_qemu_window", False)):
+            self._log(
+                "[CẢNH BÁO GPU] Chế độ Headless (-no-window) trên Emulator 37 sẽ ép về SwiftShader. "
+                "Hãy bật 'Hiện cửa sổ QEMU gốc' nếu muốn dùng ANGLE DX11."
+            )
 
     # --------------------------------------------------------------------------
     # Thread-Safe Logging & Status Queue
@@ -1198,6 +1212,12 @@ class PixelOSLauncherApp(ctk.CTk):
             h = int(self.cfg.get("custom_height", 2400))
             dpi = int(self.cfg.get("custom_dpi", 420))
 
+        if self.cfg.get("gpu_backend") == "angle_indirect" and not bool(self.cfg.get("show_qemu_window", False)):
+            self._log(
+                "[CẢNH BÁO GPU] Đang chọn ANGLE DX11 nhưng tắt cửa sổ QEMU (-no-window): "
+                "Emulator v37 sẽ tự chuyển GPU về SwiftShader. Hãy bật 'Hiện cửa sổ QEMU gốc' để dùng DX11."
+            )
+
         self._ensure_avd_files(w, h, dpi)
 
         self.stop_requested.clear()
@@ -1317,7 +1337,7 @@ class PixelOSLauncherApp(ctk.CTk):
         if not enc_key_path.is_file():
             enc_key_path = ROM_DATA_DIR / "encryptionkey.img"
         cache_img_path = avd_subdir / "cache.img"
-        qemu_profile = str(attempt_cfg.get("qemu_profile", "ranchu_safe"))
+        qemu_profile = str(attempt_cfg.get("qemu_profile", "virt_compat"))
         show_boot_anim = bool(attempt_cfg.get("show_boot_anim", False))
         show_qemu_window = bool(attempt_cfg.get("show_qemu_window", False))
         cpu_max = bool(attempt_cfg.get("cpu_max", False))
@@ -1331,20 +1351,20 @@ class PixelOSLauncherApp(ctk.CTk):
             else QEMU_AARCH64_EXE
         )
 
-        if qemu_profile == "ranchu_no_audio":
-            machine_type = "ranchu"
+        if qemu_profile == "virt_lowmem":
+            machine_type = "virt"
             feature_flags = (
                 "-WindowsHypervisorPlatform,-Vulkan,-VirtioSndCard,-VirtconsoleLogcat,"
                 "-VirtioWifi,-VirtioVsockPipe,-VirtioInput,-VirtioGpuNativeSync,"
                 "-VirtioMouse,-VirtioTablet,-VirtioDualModeMouse"
             )
             no_audio_flag = True
-        elif qemu_profile == "virt_compat":
-            machine_type = "virt"
+        elif qemu_profile == "ranchu_legacy":
+            machine_type = "ranchu"
             feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput"
             no_audio_flag = False
         else:
-            machine_type = "ranchu"
+            machine_type = "virt"
             feature_flags = "-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput"
             no_audio_flag = False
 
@@ -1401,11 +1421,16 @@ class PixelOSLauncherApp(ctk.CTk):
             f"selinux={'permissive' if selinux_permissive else 'enforcing'})"
         )
         boot_log_path = DATA_DIR / "last_emulator_boot.log"
-        recent_lines: deque[str] = deque(maxlen=120)
+        recent_lines: deque[str] = deque(maxlen=150)
         last_milestone = {"line": ""}
         fatal_err = {"msg": ""}
         fatal_event = threading.Event()
-        stage_ts: dict[str, float | None] = {"audit_1403": None, "second_stage": None}
+        stage_ts: dict[str, float | None] = {
+            "audit_1403": None,
+            "second_stage": None,
+            "early_init_trace": None,
+            "last_kmsg_output": None,
+        }
 
         self.emulator_proc = subprocess.Popen(
             cmd,
@@ -1421,22 +1446,30 @@ class PixelOSLauncherApp(ctk.CTk):
         self.job_guard.assign(self.emulator_proc)
 
         def _drain_emu_output(proc: subprocess.Popen) -> None:
+            kmsg_ts_re = re.compile(r"^\s*(?:\[QEMU\]\s*)?\[\s*\d+\.\d+\]")
             keywords = (
                 "fatal", "panic", "error", "warning |", "linux version",
-                "first_stage", "first stage", "second stage", "init:",
+                "first_stage", "first stage", "second stage", "second_stage",
+                "pixelos-vm:", "kernelsu", "ksuinit", "init:",
                 "kernel command line", "freeing unused", "ueventd",
-                "selinux", "secilc", "apexd", "bootanim", "adbd", "mounted",
-                "androidboot", "bootconfig", "zygote", "el0_da", "el0_undef",
+                "selinux", "secilc", "avc:", "apexd", "bootanim", "adbd", "mounted",
+                "androidboot", "bootconfig", "zygote", "servicemanager", "hwservicemanager",
+                "surfaceflinger", "system_server", "vold", "keystore", "logd",
+                "restorecon", "mount_all", "userdata", "failed to mount",
+                "el0_da", "el0_undef", "sigsegv", "segmentation fault", "tombstone",
                 "audit: type=1403", "failed to read vbmeta", "realpath failed",
-                "unable to open selinux policy",
+                "unable to open selinux policy", "failed to allocate", "gmem.c",
             )
             verbose_stream_markers = (
-                "init:", "first stage", "first_stage", "second stage",
-                "kernel command line", "freeing unused", "ueventd",
-                "selinux", "secilc", "apexd", "bootanim", "adbd", "zygote",
-                "androidboot", "bootconfig", "audit: type=1403",
+                "init:", "first stage", "first_stage", "second stage", "second_stage",
+                "pixelos-vm:", "kernelsu", "ksuinit", "avc:", "kernel command line",
+                "freeing unused", "ueventd", "selinux", "secilc", "apexd", "bootanim",
+                "adbd", "zygote", "servicemanager", "hwservicemanager", "surfaceflinger",
+                "system_server", "vold", "keystore", "logd", "restorecon", "mount_all",
+                "failed to mount", "androidboot", "bootconfig", "audit: type=1403",
                 "failed to read vbmeta", "realpath failed", "unable to open selinux policy",
-                "el0_da", "el0_undef", "attempted to kill init",
+                "el0_da", "el0_undef", "attempted to kill init", "sigsegv", "tombstone",
+                "failed to allocate", "gmem.c",
             )
             fatal_patterns = (
                 "pci bus not available",
@@ -1444,6 +1477,9 @@ class PixelOSLauncherApp(ctk.CTk):
                 "invalid machine type",
                 "kernel panic - not syncing",
                 "fatal |",
+                "failed to allocate",
+                "gmem.c:",
+                "out of memory",
             )
             panic_trigger_patterns = (
                 "internal error:",
@@ -1468,10 +1504,27 @@ class PixelOSLauncherApp(ctk.CTk):
                             continue
                         recent_lines.append(line)
                         low = line.lower()
+                        is_kmsg_line = bool(kmsg_ts_re.match(line))
+
+                        if is_kmsg_line or "init:" in low or "pixelos-vm:" in low or "avc:" in low:
+                            stage_ts["last_kmsg_output"] = time.monotonic()
 
                         if ("audit: type=1403" in low or "loading selinux policy" in low) and stage_ts["audit_1403"] is None:
                             stage_ts["audit_1403"] = time.monotonic()
-                        if "second stage started" in low or "init second stage" in low or "adbd" in low:
+                        if "pixelos-vm: second_stage" in low:
+                            now_ts = time.monotonic()
+                            if stage_ts["early_init_trace"] is None:
+                                stage_ts["early_init_trace"] = now_ts
+                            stage_ts["second_stage"] = now_ts
+                        elif (
+                            "second stage started" in low
+                            or "init second stage" in low
+                            or "adbd" in low
+                            or "servicemanager" in low
+                            or "zygote" in low
+                            or "vold" in low
+                            or "surfaceflinger" in low
+                        ):
                             stage_ts["second_stage"] = time.monotonic()
 
                         if any(p in low for p in panic_trigger_patterns):
@@ -1487,17 +1540,23 @@ class PixelOSLauncherApp(ctk.CTk):
                                 fatal_err["msg"] = fatal_err["msg"] or panic_summary or line[:220]
                                 fatal_event.set()
                         if any(p in low for p in fatal_patterns) and not fatal_event.is_set():
-                            if not fatal_err["msg"] or "kernel panic" in low:
+                            if not fatal_err["msg"] or "kernel panic" in low or "failed to allocate" in low:
                                 fatal_err["msg"] = line[:220]
                             if "kernel panic" not in low:
                                 fatal_event.set()
-                        if any(k in low for k in keywords):
-                            last_milestone["line"] = line[:140]
+                        if is_kmsg_line or any(k in low for k in keywords):
+                            if not ("androidboot." in low and not is_kmsg_line):
+                                last_milestone["line"] = line[:140]
                             should_stream = any(
                                 k in low
-                                for k in ("fatal", "panic", "error", "first_stage", "second stage", "adbd", "audit: type=1403", "failed to read vbmeta", "realpath failed")
+                                for k in (
+                                    "fatal", "panic", "error", "first_stage", "second stage",
+                                    "second_stage", "pixelos-vm:", "kernelsu", "ksuinit",
+                                    "adbd", "avc:", "audit: type=1403", "failed to read vbmeta",
+                                    "realpath failed", "failed to allocate", "gmem.c",
+                                )
                             )
-                            if verbose_kmsg and any(m in low for m in verbose_stream_markers):
+                            if verbose_kmsg and (is_kmsg_line or any(m in low for m in verbose_stream_markers)):
                                 should_stream = True
                             if (
                                 should_stream
@@ -1522,13 +1581,20 @@ class PixelOSLauncherApp(ctk.CTk):
             if self.stop_requested.is_set():
                 return "stopped"
 
-            # Detect post-SELinux second_stage init stall (common with TCG multi-thread / virt conflict / LKM mismatch)
             t_1403 = stage_ts["audit_1403"]
             if t_1403 is not None and stage_ts["second_stage"] is None:
-                if time.monotonic() - t_1403 >= 30.0:
+                now_mono = time.monotonic()
+                elapsed_1403 = now_mono - t_1403
+                last_out = stage_ts["last_kmsg_output"]
+                quiet_secs = (now_mono - last_out) if last_out is not None else elapsed_1403
+                if elapsed_1403 >= 180.0 and (quiet_secs >= 30.0 or elapsed_1403 >= 240.0):
+                    if stage_ts["early_init_trace"] is None:
+                        raise RuntimeError(
+                            "STALL_AFTER_1403: Quá 180s sau 'audit: type=1403' nhưng không nhận được dấu vết "
+                            "'pixelos-vm: second_stage early-init' (có thể kẹt tại SetupSelinux -> second_stage hoặc hook KernelSU)."
+                        )
                     raise RuntimeError(
-                        "STALL_AFTER_1403: QEMU bị treo >30s sau 'audit: type=1403' (init second_stage không khởi chạy; "
-                        "thường do -accel tcg,thread=multi hoặc hook KernelSU)."
+                        "STALL_AFTER_1403: Quá 180s sau 'audit: type=1403' và không còn log init mới (treo trong second_stage)."
                     )
 
             if fatal_event.is_set():
@@ -1536,7 +1602,12 @@ class PixelOSLauncherApp(ctk.CTk):
                 tail = " | ".join(list(recent_lines)[-20:])
                 tail_low = (fatal_err["msg"] + " " + tail).lower()
                 hint = ""
-                if "secilc" in tail_low or "unable to open selinux policy" in tail_low:
+                if "failed to allocate" in tail_low or "gmem.c" in tail_low or "out of memory" in tail_low:
+                    hint = (
+                        " | Gợi ý: Máy chủ Windows 8GB thiếu commit RAM cho QEMU/netsimd. "
+                        "Hãy dùng 2-3 nhân, 2048-2560 MB RAM hoặc hồ sơ 'Virt Tối Giản'."
+                    )
+                elif "secilc" in tail_low or "unable to open selinux policy" in tail_low:
                     hint = (
                         " | Gợi ý: /system/bin/secilc trên GSI lỗi SIGSEGV khi tự compile SEPolicy. "
                         "Hãy rebuild bản portable mới nhất (CI đã precompile sẵn precompiled_sepolicy + đồng bộ .sha256)."
@@ -1548,11 +1619,11 @@ class PixelOSLauncherApp(ctk.CTk):
                     )
                 elif "attempted to kill init" in tail_low or "el0_da" in tail_low or "el0_undef" in tail_low:
                     hint = (
-                        " | Gợi ý: init userspace crash (EL0). Hãy giữ 'Ranchu An Toàn', TCG Single-Thread, "
-                        "SELinux Permissive, hoặc thử 'Boot Thường (Stock)'."
+                        " | Gợi ý: init userspace crash (EL0). Hãy giữ 'Virt Chuẩn', TCG Single-Thread, "
+                        "SELinux Permissive, hoặc kiểm tra log Stock vs KernelSU."
                     )
                 elif use_ksu and ("panic" in tail_low or "cfi" in tail_low):
-                    hint = " | Gợi ý: thử chuyển sang 'Boot Thường (Stock / No-KSU)' hoặc dùng 'Ranchu An Toàn'."
+                    hint = " | Gợi ý: Lỗi kernel/CFI với LKM hiện tại; hãy thử 'Boot Thường (Stock / No-KSU)' để đối chiếu."
                 raise RuntimeError(f"QEMU lỗi khởi động: {fatal_err['msg']}{hint}")
             if self.emulator_proc.poll() is not None:
                 tail = " | ".join(list(recent_lines)[-8:])
@@ -1562,6 +1633,9 @@ class PixelOSLauncherApp(ctk.CTk):
                 self.active_adb_serial = serial
                 adb_ready = True
                 break
+            if saw_offline and stage_ts["second_stage"] is None:
+                stage_ts["second_stage"] = time.monotonic()
+                self._log("[BOOT] Đã phát hiện emulator ADB offline — second_stage init và adbd đã khởi chạy.")
             if tick > 0 and tick % 20 == 0:
                 if saw_offline:
                     try:
@@ -1581,6 +1655,7 @@ class PixelOSLauncherApp(ctk.CTk):
         self._set_state("starting_services", "TRẠNG THÁI: ĐANG KHỞI ĐỘNG ANDROID SERVICES...", "#38BDF8")
         self._log(f"ADB đã kết nối ({self.active_adb_serial}). Đang chờ sys.boot_completed=1...")
 
+        seen_logcat: deque[str] = deque(maxlen=200)
         booted = False
         for tick in range(320):
             if self.stop_requested.is_set() or (self.emulator_proc and self.emulator_proc.poll() is not None):
@@ -1589,6 +1664,23 @@ class PixelOSLauncherApp(ctk.CTk):
             if res.returncode == 0 and res.stdout.strip() == "1":
                 booted = True
                 break
+            if verbose_kmsg and tick % 8 == 0:
+                try:
+                    lc = self._run_adb(
+                        ["logcat", "-d", "-b", "main,system,crash", "-t", "20", "*:E"],
+                        timeout=6,
+                    )
+                    if lc.returncode == 0 and lc.stdout:
+                        new_lines = [
+                            ln.strip()
+                            for ln in lc.stdout.splitlines()
+                            if ln.strip() and not ln.startswith("---------") and ln.strip() not in seen_logcat
+                        ]
+                        for ln in new_lines[-4:]:
+                            seen_logcat.append(ln)
+                            self._log(f"[LOGCAT] {ln[:180]}")
+                except Exception:
+                    pass
             if tick > 0 and tick % 20 == 0:
                 self._log(f"[BOOT] Đang khởi động Android ART/SystemServer ({int(tick * 1.5)}s)...")
             time.sleep(1.5)
@@ -1652,40 +1744,52 @@ class PixelOSLauncherApp(ctk.CTk):
                 self.emulator_proc = None
 
             auto_fallback = bool(self.cfg.get("auto_fallback", True)) and not self.stop_requested.is_set()
-            stock_ramdisk = ROM_DATA_DIR / "ramdisk_stock.img"
-            is_already_safest = (
-                primary_cfg.get("qemu_profile") == "ranchu_safe"
+            is_already_lowmem = (
+                primary_cfg.get("qemu_profile") == "virt_lowmem"
+                and int(primary_cfg.get("cpu_cores", 3)) <= 2
+                and int(primary_cfg.get("ram_mb", 2560)) <= 2048
                 and primary_cfg.get("tcg_mode", "single") == "single"
                 and not bool(primary_cfg.get("cpu_max", False))
-                and not use_ksu
             )
 
-            if auto_fallback and not is_already_safest:
-                self._log(f"[AUTO-FALLBACK] Phát hiện lỗi/treo ({exc}). Đang dọn dẹp và thử lại tự động ở Chế Độ An Toàn...")
+            if auto_fallback and not is_already_lowmem:
+                self._log(f"[AUTO-FALLBACK] Phát hiện lỗi/treo ({exc}). Đang dọn dẹp và thử lại tự động trên Virt...")
                 fallback_cfg = dict(primary_cfg)
-                fallback_cfg["qemu_profile"] = "ranchu_safe"
                 fallback_cfg["tcg_mode"] = "single"
                 fallback_cfg["cpu_max"] = False
-                fallback_ramdisk = ramdisk_path
-                fallback_ksu = use_ksu
+                exc_low = str(exc).lower()
+                is_oom = any(
+                    tok in exc_low
+                    for tok in ("failed to allocate", "gmem.c", "3221226505", "0xc0000409", "out of memory")
+                )
 
-                # On STALL_AFTER_1403 or KSU-specific crash, keep Stock ramdisk as cleanest safe baseline
-                if use_ksu and stock_ramdisk.is_file() and (
-                    "STALL_AFTER_1403" in str(exc)
+                # Retry virt keeping user's selected KSU/Stock ramdisk first; step down cores/RAM on OOM or single-thread failures
+                if (
+                    is_oom
                     or primary_cfg.get("tcg_mode", "single") == "single"
+                    or primary_cfg.get("qemu_profile") == "ranchu_legacy"
                 ):
-                    fallback_ramdisk = stock_ramdisk
-                    fallback_ksu = False
-                    self._log("[AUTO-FALLBACK] Chuyển ramdisk sang Stock (ramdisk_stock.img) + Ranchu Single-Thread để đảm bảo vào Android.")
+                    fallback_cfg["qemu_profile"] = "virt_lowmem"
+                    fallback_cfg["cpu_cores"] = min(2, int(primary_cfg.get("cpu_cores", 3)))
+                    fallback_cfg["ram_mb"] = min(2048, int(primary_cfg.get("ram_mb", 2560)))
+                    self._log(
+                        f"[AUTO-FALLBACK] Giữ nguyên ramdisk ({ramdisk_path.name}), hạ xuống Virt Tối Giản "
+                        f"({fallback_cfg['cpu_cores']} nhân / {fallback_cfg['ram_mb']} MB, tắt âm thanh & WiFi) để tránh OOM."
+                    )
+                else:
+                    fallback_cfg["qemu_profile"] = "virt_compat"
+                    self._log(
+                        f"[AUTO-FALLBACK] Giữ nguyên ramdisk ({ramdisk_path.name}), chuyển về Virt Chuẩn Single-Thread (tắt -cpu max / tcg=multi)."
+                    )
 
                 self.boot_start_time = time.monotonic()
-                self._set_state("booting_kernel", "TRẠNG THÁI: FALLBACK SAFE MODE...", "#F59E0B")
+                self._set_state("booting_kernel", "TRẠNG THÁI: FALLBACK VIRT SAFE MODE...", "#F59E0B")
                 time.sleep(1.5)
                 try:
                     self._run_vm_attempt(
-                        fallback_ramdisk,
-                        fallback_ksu,
-                        pending_expand and fallback_ksu,
+                        ramdisk_path,
+                        use_ksu,
+                        pending_expand,
                         preset,
                         w,
                         h,

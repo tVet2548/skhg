@@ -24,8 +24,8 @@ set "GPU_MODE=__GPU_BACKEND__"
 set "QEMU_EXTRA=__QEMU_TCG_FLAGS__"
 for %%A in (%*) do (
     if /i "%%~A"=="--stock" set "USE_STOCK=1"
-    if /i "%%~A"=="--safe" set "QEMU_EXTRA=-qemu -machine type=ranchu -accel tcg,thread=single -no-reboot"
-    if /i "%%~A"=="--turbo" set "QEMU_EXTRA=-qemu -machine type=ranchu -cpu max -accel tcg,thread=multi -no-reboot"
+    if /i "%%~A"=="--safe" set "QEMU_EXTRA=-qemu -machine type=virt -accel tcg,thread=single -no-reboot"
+    if /i "%%~A"=="--turbo" set "QEMU_EXTRA=-qemu -machine type=virt -cpu max -accel tcg,thread=multi -no-reboot"
     if /i "%%~A"=="--angle" set "GPU_MODE=angle_indirect"
     if /i "%%~A"=="--swiftshader" set "GPU_MODE=swiftshader_indirect"
 )

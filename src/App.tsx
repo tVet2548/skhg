@@ -154,7 +154,7 @@ export default function App() {
       },
       {
         id: 4,
-        title: '04. Safe Ranchu Launch, Auto-Fallback & 7z',
+        title: '04. Safe Virt Launch, Auto-Fallback & 7z',
         summary:
           `Writes generic_arm64 config.ini (vm.heapSize=576), launches qemu-system-aarch64(-headless).exe with -machine type=${config.machineType} -accel tcg,thread=${activeTcgThread}${config.cpuMax ? ' -cpu max' : ''} and -gpu ${config.gpuBackend} for i5-3475S + Intel HD 4000, and splits -mx=1 7z volumes < 1.9 GB.`,
         inputs: `${config.vmCores} Cores · ${config.memoryMb} MB · ${config.machineType} · tcg=${activeTcgThread} · -gpu ${config.gpuBackend}`,
@@ -165,7 +165,7 @@ export default function App() {
           `7z a -t7z -mx=1 -mmt=on -v${config.splitVolumeMb}m PortableVM.7z PortableVM`,
         ],
         criticalGuard:
-          'PixelOS Launcher watches 30s post-audit-1403 stalls and auto-restarts once in Safe Mode (Stock ramdisk + Ranchu single-thread + SwiftShader).',
+          'PixelOS Launcher uses -machine type=virt, watches 180s post-audit-1403 stalls with full init/kmsg/logcat streaming, and falls back to 2-core/2048MB Virt LowMem on OOM while keeping KernelSU.',
       },
     ],
     [config, activeVmMode, activeTcgThread],
@@ -457,8 +457,8 @@ export default function App() {
                   }
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
-                  <option value="ranchu">ranchu (Safe Default)</option>
-                  <option value="virt">virt (Experimental)</option>
+                  <option value="virt">virt (Emulator 37 Default)</option>
+                  <option value="ranchu">ranchu (Legacy v32 only)</option>
                 </select>
               </div>
             </div>
@@ -490,6 +490,7 @@ export default function App() {
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
                   <option value={2048}>2048 MB</option>
+                  <option value={2560}>2560 MB</option>
                   <option value={3072}>3072 MB</option>
                   <option value={4096}>4096 MB</option>
                   <option value={6144}>6144 MB</option>

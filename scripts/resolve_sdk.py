@@ -876,6 +876,43 @@ def patch_vendor_ext4(
     rc_updated = rc_text
     for script_name in adb_scripts:
         rc_updated = rc_updated.replace(f"/system_ext/bin/{script_name}", f"/vendor/bin/{script_name}")
+
+    trace_marker = "# --- PIXELOS_SECOND_STAGE_TRACE_AND_ADB ---"
+    if trace_marker not in rc_updated:
+        second_stage_block = (
+            f"\n{trace_marker}\n"
+            "on early-init\n"
+            "    loglevel 7\n"
+            '    write /proc/sys/kernel/printk "7 7 1 7"\n'
+            '    write /dev/kmsg "pixelos-vm: second_stage early-init started"\n'
+            "    setprop sys.usb.config adb\n"
+            "    setprop persist.sys.usb.config adb\n"
+            "\n"
+            "on init\n"
+            "    loglevel 7\n"
+            '    write /proc/sys/kernel/printk "7 7 1 7"\n'
+            '    write /dev/kmsg "pixelos-vm: second_stage on init"\n'
+            "\n"
+            "on fs\n"
+            "    loglevel 7\n"
+            '    write /dev/kmsg "pixelos-vm: second_stage on fs"\n'
+            "    start adbd\n"
+            "\n"
+            "on post-fs\n"
+            '    write /dev/kmsg "pixelos-vm: second_stage on post-fs"\n'
+            "\n"
+            "on post-fs-data\n"
+            '    write /dev/kmsg "pixelos-vm: second_stage on post-fs-data"\n'
+            "    setprop persist.sys.usb.config adb\n"
+            "    setprop sys.usb.config adb\n"
+            "    start adbd\n"
+            "\n"
+            "on boot\n"
+            '    write /dev/kmsg "pixelos-vm: second_stage on boot"\n'
+            "    start adbd\n"
+        )
+        rc_updated = rc_updated.rstrip("\n") + "\n" + second_stage_block
+
     if rc_updated != rc_text:
         _debugfs_write_file(
             vendor_part_path,
@@ -910,12 +947,26 @@ def patch_vendor_ext4(
 
     bp_ctx = _debugfs_get_selinux(vendor_part_path, "build.prop", "u:object_r:vendor_file:s0")
     bp_text = _debugfs_cat(vendor_part_path, "build.prop").decode("utf-8", errors="replace")
-    bp_lines = [ln for ln in bp_text.splitlines() if not ln.startswith(("persist.sys.usb.config=", "sys.usb.config=", "ro.adb.secure=", "ro.debuggable="))]
+    managed_bp_prefixes = (
+        "persist.sys.usb.config=",
+        "sys.usb.config=",
+        "ro.adb.secure=",
+        "ro.debuggable=",
+        "service.adb.root=",
+        "ro.boot.verifiedbootstate=",
+        "ro.boot.vbmeta.device_state=",
+        "ro.boot.flash.locked=",
+    )
+    bp_lines = [ln for ln in bp_text.splitlines() if not ln.startswith(managed_bp_prefixes)]
     bp_lines.extend([
         "persist.sys.usb.config=adb",
         "sys.usb.config=adb",
         "ro.adb.secure=0",
         "ro.debuggable=1",
+        "service.adb.root=1",
+        "ro.boot.verifiedbootstate=orange",
+        "ro.boot.vbmeta.device_state=unlocked",
+        "ro.boot.flash.locked=0",
     ])
     _debugfs_write_file(
         vendor_part_path,

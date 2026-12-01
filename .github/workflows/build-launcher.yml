@@ -113,8 +113,8 @@ jobs:
 
           $defaultConfig = @'
           {
-            "cpu_cores": 4,
-            "ram_mb": 3072,
+            "cpu_cores": 3,
+            "ram_mb": 2560,
             "resolution_preset": "Native / Default",
             "custom_width": 1080,
             "custom_height": 2400,
@@ -130,7 +130,7 @@ jobs:
             "tcg_mode": "single",
             "auto_fallback": true,
             "gpu_backend": "swiftshader_indirect",
-            "qemu_profile": "ranchu_safe",
+            "qemu_profile": "virt_compat",
             "verbose_kmsg": true,
             "selinux_permissive": true,
             "scrcpy_bitrate": "8M",
@@ -154,7 +154,7 @@ jobs:
             ### PixelOS 17 Desktop Control Center (`PixelOS_Launcher.exe`)
             - **Zero-Install Portable**: Extract `PixelOS_Launcher_Portable.zip` directly into `PixelOS17_Portable/` or `Google_Android17_Portable/` alongside `emulator/` and `rom_data/`.
             - **Bundled Scrcpy**: Includes latest `Genymobile/scrcpy` (win64) in `tools/scrcpy/` pre-configured with H.264 + Direct3D rendering for Intel HD 4000 (`0x0162`).
-            - **Features**: Safe Ranchu + Single-Thread TCG defaults, 30s post-`audit: 1403` Watchdog Auto-Fallback, SwiftShader / ANGLE DX11 DLL switcher, Stock/KernelSU switcher, Drag & Drop `.apk`/`.apks`/`.xapk` installer, GSF ID extractor, and `+10GB` sparse userdata expansion.
+            - **Features**: Emulator v37 `Virt` + Single-Thread TCG defaults (3c / 2560MB), 180s post-`audit: 1403` diagnostics + KSU-preserving OOM auto-fallback, SwiftShader / ANGLE DX11 DLL switcher, Stock/KernelSU switcher, Drag & Drop `.apk`/`.apks`/`.xapk` installer, GSF ID extractor, and `+10GB` sparse userdata expansion.
           files: |
             dist/PixelOS_Launcher.exe
             dist/PixelOS_Launcher_Portable.zip

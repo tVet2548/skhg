@@ -64,13 +64,13 @@ on:
           - "single"
           - "multi"
       vm_cores:
-        description: "CPU cores allocated to QEMU/Emulator (i5-3475S = 4 physical cores)"
+        description: "CPU cores allocated to QEMU/Emulator (3 recommended for 8GB host stability on i5-3475S)"
         required: true
-        default: "4"
+        default: "3"
       vm_memory_mb:
-        description: "RAM in MB allocated to VM (3072 MB safe for 8GB commit charge)"
+        description: "RAM in MB allocated to VM (2560 MB safe for 8GB commit charge)"
         required: true
-        default: "3072"
+        default: "2560"
       gpu_backend:
         description: "Emulator GPU backend (swiftshader_indirect stable CPU; angle_indirect DX11 HD 4000)"
         required: true
@@ -95,8 +95,8 @@ env:
   KSU_RELEASE_TAG: ${{ inputs.ksu_release_tag || 'latest' }}
   EMULATOR_TRACK: ${{ inputs.emulator_track || 'auto-37-to-32' }}
   TCG_MODE: ${{ inputs.tcg_mode || 'single' }}
-  VM_CORES: ${{ inputs.vm_cores || '4' }}
-  VM_MEMORY_MB: ${{ inputs.vm_memory_mb || '3072' }}
+  VM_CORES: ${{ inputs.vm_cores || '3' }}
+  VM_MEMORY_MB: ${{ inputs.vm_memory_mb || '2560' }}
   GPU_BACKEND: ${{ inputs.gpu_backend || 'swiftshader_indirect' }}
   SPLIT_VOLUME_MB: ${{ inputs.split_volume_mb || '1900' }}
 
@@ -296,7 +296,7 @@ jobs:
             -e "s|__GPU_BACKEND__|$GPU_BACKEND|g" \
             -e "s|__NO_ANIM_FLAGS__|-no-boot-anim|g" \
             -e "s|__QEMU_FEATURE_FLAGS__|-WindowsHypervisorPlatform,-Vulkan,-VirtioVsockPipe,-VirtioInput|g" \
-            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=ranchu -accel tcg,thread=$TCG_MODE -no-reboot|g" \
+            -e "s|__QEMU_TCG_FLAGS__|-qemu -machine type=virt -accel tcg,thread=$TCG_MODE -no-reboot|g" \
             -e "s|__VM_DISPLAY_NAME__|$VM_DISPLAY_NAME|g" \
             -e "s|__ANIM_SCALE__|0.25|g" \
             portable/Start_PixelOS17.bat > "$PORTABLE_DIR/Start_PixelOS17.bat"
@@ -385,7 +385,7 @@ jobs:
           body: |
             ### ${{ env.VM_DISPLAY_NAME }} Portable VM (Windows x64 — Zero Install)
             - **Build Mode**: `${{ env.VM_MODE }}` (`sysimg_source`: `${{ env.SYSIMG_SOURCE }}`)
-            - **Emulator Engine**: Android Emulator track `${{ env.EMULATOR_TRACK }}` (ARM64 Ranchu + `-accel tcg,thread=${{ env.TCG_MODE }}`)
+            - **Emulator Engine**: Android Emulator track `${{ env.EMULATOR_TRACK }}` (ARM64 `virt` + `-accel tcg,thread=${{ env.TCG_MODE }}`)
             - **GKI & KernelSU**: `${{ env.GKI_PREFERENCE }}` · `tiann/KernelSU` `${{ env.KSU_RELEASE_TAG }}` (vermagic-verified LKM + `KernelSU.apk`, plus Stock `ramdisk_stock.img`)
             - **Hardware Target**: Intel Core i5-3475S (`${{ env.VM_CORES }}` cores, `${{ env.VM_MEMORY_MB }}MB` RAM) + Intel HD 4000 (`0x0162`, `-gpu ${{ env.GPU_BACKEND }}`)
             - **Storage**: 2GB sparse `userdata.img` + automatic first-boot NTFS `compact /c`
